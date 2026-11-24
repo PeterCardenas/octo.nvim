@@ -1427,29 +1427,23 @@ function M.add_pr_issue_or_review_thread_comment(body)
     if not utils.is_blank(comment_under_cursor) and vim.fn.confirm("Reply to comment?", "&Yes\n&No", 2) == 1 then
       comment.replyTo = not utils.is_blank(comment_under_cursor.replyTo) and comment_under_cursor.replyTo.id
         or comment_under_cursor.id
-      vim.api.nvim_buf_set_lines(
-        buffer.bufnr,
-        comment_under_cursor.bufferEndLine,
-        comment_under_cursor.bufferEndLine,
-        false,
-        { "x", "x", "x", "x" }
-      )
-      writers.write_comment(buffer.bufnr, comment, comment_kind, comment_under_cursor.bufferEndLine + 1)
-      vim.fn.execute(":" .. comment_under_cursor.bufferEndLine + 3)
+      local insert_index = comment_under_cursor.bufferEndLine
+      if comment_under_cursor.reactionLine then
+        insert_index = math.max(insert_index, comment_under_cursor.reactionLine + 1)
+      end
+      writers.insert_comment(buffer.bufnr, comment, comment_kind, insert_index + 1)
+      vim.fn.execute(":" .. insert_index + 3)
       vim.cmd [[startinsert]]
     else
       add_top_level_comment(buffer, comment, comment_kind)
     end
   elseif comment_kind == "PullRequestReviewComment" or comment_kind == "PullRequestComment" then
-    vim.api.nvim_buf_set_lines(
-      buffer.bufnr,
-      _thread.bufferEndLine,
-      _thread.bufferEndLine,
-      false,
-      { "x", "x", "x", "x" }
-    )
-    writers.write_comment(buffer.bufnr, comment, comment_kind, _thread.bufferEndLine + 1)
-    vim.fn.execute(":" .. _thread.bufferEndLine + 3)
+    local insert_index = _thread.bufferEndLine
+    if _thread.reactionLine then
+      insert_index = math.max(insert_index, _thread.reactionLine + 1)
+    end
+    writers.insert_comment(buffer.bufnr, comment, comment_kind, insert_index + 1)
+    vim.fn.execute(":" .. insert_index + 3)
     vim.cmd [[startinsert]]
   end
 
@@ -1499,7 +1493,12 @@ M.add_pr_issue_or_review_thread_comment_reply = function()
 
   -- Use the created draft's extmark so long quotes do not depend on a fixed scan window.
   vim.schedule(function()
-    if not reply_draft then
+    if
+      not reply_draft
+      or not vim.api.nvim_buf_is_valid(buffer.bufnr)
+      or not _G.octo_buffers
+      or _G.octo_buffers[buffer.bufnr] ~= buffer
+    then
       return
     end
     local mark = vim.api.nvim_buf_get_extmark_by_id(
@@ -1508,16 +1507,35 @@ M.add_pr_issue_or_review_thread_comment_reply = function()
       reply_draft.extmark,
       { details = true }
     )
-    if not mark[1] then
+    if not mark[1] or not mark[3] then
       return
     end
     local body_start = utils.get_extmark_region(buffer.bufnr, mark)
-    local target_line = body_start + quoted_line_count
-    local line = vim.api.nvim_buf_get_lines(buffer.bufnr, target_line - 1, target_line, false)[1]
+    local quote_end_line = body_start + quoted_line_count
+    local line = vim.api.nvim_buf_get_lines(buffer.bufnr, quote_end_line - 1, quote_end_line, false)[1]
     if line and line:match "^>" then
-      vim.api.nvim_win_set_cursor(0, { target_line, #line })
-      vim.cmd [[startinsert!]]
-      vim.api.nvim_feedkeys("\n\n", "n", false)
+      -- Insert a body row within the quoted block so typing remains inside its extmark.
+      vim.api.nvim_buf_set_lines(buffer.bufnr, quote_end_line, quote_end_line, false, { "" })
+      local updated_mark = vim.api.nvim_buf_get_extmark_by_id(
+        buffer.bufnr,
+        constants.OCTO_COMMENT_NS,
+        reply_draft.extmark,
+        { details = true }
+      )
+      if not updated_mark[1] or not updated_mark[3] then
+        return
+      end
+      local end_row =
+        math.min(math.max(updated_mark[3].end_row, quote_end_line + 2), vim.api.nvim_buf_line_count(buffer.bufnr))
+      vim.api.nvim_buf_set_extmark(buffer.bufnr, constants.OCTO_COMMENT_NS, updated_mark[1], updated_mark[2], {
+        id = reply_draft.extmark,
+        end_row = end_row,
+        end_col = updated_mark[3].end_col,
+        right_gravity = true,
+        end_right_gravity = false,
+      })
+      vim.api.nvim_win_set_cursor(0, { quote_end_line + 1, 0 })
+      vim.cmd [[startinsert]]
     end
   end)
 end
@@ -1666,45 +1684,43 @@ function M.delete_comment()
 
           if comment.kind == "PullRequestReviewComment" then
             local review = reviews.get_current_review()
-            if not review then
-              utils.error "Cannot find review for this comment"
-              return
-            end
+            if review then
+              local threads = resp.data.deletePullRequestReviewComment.pullRequestReview.pullRequest.reviewThreads.nodes
 
-            local threads = resp.data.deletePullRequestReviewComment.pullRequestReview.pullRequest.reviewThreads.nodes
+              -- check if there is still at least a PENDING comment
+              local review_was_deleted = true
+              for _, thread in ipairs(threads) do
+                for _, c in ipairs(thread.comments.nodes) do
+                  if c.state == "PENDING" then
+                    review_was_deleted = false
+                    break
+                  end
+                end
+              end
+              if review_was_deleted then
+                -- we deleted the last pending comment and therefore GitHub closed the review, create a new one
+                review:create(function(resp)
+                  review.id = resp.data.addPullRequestReview.pullRequestReview.id
+                  local updated_threads =
+                    resp.data.addPullRequestReview.pullRequestReview.pullRequest.reviewThreads.nodes
+                  review:update_threads(updated_threads)
+                end)
+              else
+                review:update_threads(threads)
+              end
 
-            -- check if there is still at least a PENDING comment
-            local review_was_deleted = true
-            for _, thread in ipairs(threads) do
-              for _, c in ipairs(thread.comments.nodes) do
-                if c.state == "PENDING" then
-                  review_was_deleted = false
+              -- check if we removed the last comment of a thread
+              local thread_was_deleted = true
+              for _, thread in ipairs(threads) do
+                if threadId == thread.id then
+                  thread_was_deleted = false
                   break
                 end
               end
-            end
-            if review_was_deleted then
-              -- we deleted the last pending comment and therefore GitHub closed the review, create a new one
-              review:create(function(resp)
-                review.id = resp.data.addPullRequestReview.pullRequestReview.id
-                local updated_threads = resp.data.addPullRequestReview.pullRequestReview.pullRequest.reviewThreads.nodes
-                review:update_threads(updated_threads)
-              end)
-            else
-              review:update_threads(threads)
-            end
-
-            -- check if we removed the last comment of a thread
-            local thread_was_deleted = true
-            for _, thread in ipairs(threads) do
-              if threadId == thread.id then
-                thread_was_deleted = false
-                break
+              if thread_was_deleted then
+                close_review_thread_buffer()
+                return
               end
-            end
-            if thread_was_deleted then
-              close_review_thread_buffer()
-              return
             end
           end
 

@@ -57,6 +57,101 @@ local function has_comment_metadata(self, target)
 end
 
 ---@param self OctoBuffer
+---@param metadata CommentMetadata
+---@return boolean
+local function is_live_comment_metadata(self, metadata)
+  if
+    not vim.api.nvim_buf_is_valid(self.bufnr)
+    or not _G.octo_buffers
+    or _G.octo_buffers[self.bufnr] ~= self
+    or not has_comment_metadata(self, metadata)
+  then
+    return false
+  end
+  local mark = vim.api.nvim_buf_get_extmark_by_id(self.bufnr, constants.OCTO_COMMENT_NS, metadata.extmark, {
+    details = true,
+  })
+  return #mark == 3
+end
+
+---@param message string
+---@return string
+local function comment_mutation_error(message)
+  local normalized = message:lower()
+  if
+    normalized:find("one pending review per pull request", 1, true)
+    or normalized:find("can only have one pending review", 1, true)
+  then
+    return "You have a pending review on this PR; add the reply from the review (:Octo review resume) or submit/discard it first"
+  end
+  return message
+end
+
+---@param self OctoBuffer
+---@param metadata CommentMetadata
+---@param submit fun(callback: fun(output: string?, stderr: string?, status: integer?))
+---@param on_success fun(output: string)
+local function run_comment_mutation(self, metadata, submit, on_success)
+  local settled = false
+  local function fail(message)
+    if settled then
+      return
+    end
+    settled = true
+    metadata.creating = nil
+    metadata.updating = nil
+    metadata.queuedBody = nil
+    if is_live_comment_metadata(self, metadata) then
+      pcall(function()
+        self:update_metadata()
+        self:refresh_signs_after_save()
+      end)
+    end
+    utils.error(comment_mutation_error(message))
+  end
+
+  local function callback(output, stderr, status)
+    if status and status ~= 0 then
+      fail(not utils.is_blank(stderr) and stderr or "GitHub request failed with exit status " .. status)
+      return
+    end
+    if not utils.is_blank(stderr) then
+      fail(stderr)
+      return
+    end
+    if utils.is_blank(output) then
+      fail "GitHub returned an empty response"
+      return
+    end
+
+    local decoded_ok, decoded = pcall(vim.json.decode, output)
+    if not decoded_ok then
+      fail("GitHub returned invalid JSON: " .. tostring(decoded))
+      return
+    end
+    if type(decoded) == "table" and type(decoded.errors) == "table" and #decoded.errors > 0 then
+      local first_error = decoded.errors[1]
+      local message = type(first_error) == "table" and first_error.message or nil
+      fail(type(message) == "string" and message or "GitHub rejected the comment mutation")
+      return
+    end
+
+    local success, err = pcall(on_success, output)
+    if not success then
+      fail("GitHub returned an invalid comment response: " .. tostring(err))
+      return
+    end
+    settled = true
+  end
+
+  local ok, err = pcall(submit, callback)
+  if not ok then
+    local message = tostring(err):match "^[^\r\n]+" or "GitHub request failed"
+    fail(message)
+  end
+end
+
+---@param self OctoBuffer
 ---@param mark_id string
 ---@param comment_end integer
 local function extend_thread_end(self, mark_id, comment_end)
@@ -645,37 +740,38 @@ function OctoBuffer:save()
 
   -- comments
   for _, comment_metadata in ipairs(self.commentsMetadata) do
-    if comment_metadata.body ~= comment_metadata.savedBody then
-      if comment_metadata.id == -1 then
-        if not comment_metadata.creating then
-          -- Keep one create in flight for each draft until its response binds the remote ID.
-          comment_metadata.creating = true
-          if comment_metadata.kind == "IssueComment" then
-            self:do_add_issue_comment(comment_metadata)
-          elseif comment_metadata.kind == "DiscussionComment" then
-            self:do_add_discussion_comment(comment_metadata)
-          elseif comment_metadata.kind == "PullRequestReviewComment" then
-            if not utils.is_blank(comment_metadata.replyTo) then
-              if comment_metadata.state == "SUBMITTED" then
-                -- submitted replies use the REST review-comment endpoint, but the
-                -- resulting object is still a review-thread comment.
-                self:do_add_pull_request_comment(comment_metadata)
-              else
-                -- comment is a reply to a thread comment in a pending review
-                self:do_add_thread_comment(comment_metadata)
-              end
+    if comment_metadata.id == -1 then
+      if not comment_metadata.creating then
+        -- Keep one create in flight for each draft until its response binds the remote ID.
+        comment_metadata.creating = true
+        if comment_metadata.kind == "IssueComment" then
+          self:do_add_issue_comment(comment_metadata)
+        elseif comment_metadata.kind == "DiscussionComment" then
+          self:do_add_discussion_comment(comment_metadata)
+        elseif comment_metadata.kind == "PullRequestReviewComment" then
+          if not utils.is_blank(comment_metadata.replyTo) then
+            if comment_metadata.state == "SUBMITTED" then
+              -- submitted replies use the REST review-comment endpoint, but the
+              -- resulting object is still a review-thread comment.
+              self:do_add_pull_request_comment(comment_metadata)
             else
-              -- comment starts a new thread of comments
-              self:do_add_new_thread(comment_metadata)
+              -- comment is a reply to a thread comment in a pending review
+              self:do_add_thread_comment(comment_metadata)
             end
-          elseif comment_metadata.kind == "PullRequestComment" then
-            self:do_add_pull_request_comment(comment_metadata)
+          else
+            -- comment starts a new thread of comments
+            self:do_add_new_thread(comment_metadata)
           end
+        elseif comment_metadata.kind == "PullRequestComment" then
+          self:do_add_pull_request_comment(comment_metadata)
         end
-      else
-        -- comment is an existing comment
-        self:do_update_comment(comment_metadata)
       end
+    elseif comment_metadata.updating then
+      -- A save during an in-flight update must be queued even if it restores savedBody.
+      self:do_update_comment(comment_metadata, comment_metadata.body)
+    elseif comment_metadata.body ~= comment_metadata.savedBody then
+      -- comment is an existing comment
+      self:do_update_comment(comment_metadata)
     end
   end
 
@@ -769,34 +865,30 @@ function OctoBuffer:do_add_discussion_comment(comment_metadata)
   if comment_metadata.replyTo then
     f.reply_to_id = comment_metadata.replyTo
   end
-  gh.api.graphql {
-    query = mutations.add_discussion_comment,
-    f = f,
-    jq = ".data.addDiscussionComment.comment",
-    opts = {
-      cb = gh.create_callback {
-        failure = function(message)
-          comment_metadata.creating = nil
-          utils.error(message)
-        end,
-        success = function(output)
-          local resp = vim.json.decode(output)
-          comment_metadata.creating = nil
-          if not has_comment_metadata(self, comment_metadata) then
-            return
-          end
+  run_comment_mutation(self, comment_metadata, function(callback)
+    gh.api.graphql {
+      query = mutations.add_discussion_comment,
+      f = f,
+      jq = ".data.addDiscussionComment.comment",
+      opts = { cb = callback },
+    }
+  end, function(output)
+    local resp = vim.json.decode(output)
+    comment_metadata.creating = nil
+    if not has_comment_metadata(self, comment_metadata) then
+      return
+    end
 
-          comment_metadata.id = resp.id
-          comment_metadata.savedBody = resp.body
-          if type(comment_metadata.replyTo) == "string" then
-            comment_metadata.replyTo = { id = comment_metadata.replyTo }
-          end
-          self:update_metadata()
-          self:refresh_signs_after_save()
-        end,
-      },
-    },
-  }
+    comment_metadata.id = resp.id
+    comment_metadata.savedBody = resp.body
+    if type(comment_metadata.replyTo) == "string" then
+      comment_metadata.replyTo = { id = comment_metadata.replyTo }
+    end
+    if is_live_comment_metadata(self, comment_metadata) then
+      self:update_metadata()
+      self:refresh_signs_after_save()
+    end
+  end)
 end
 
 ---Add a new comment to the issue/PR
@@ -806,31 +898,27 @@ function OctoBuffer:do_add_issue_comment(comment_metadata)
   local obj = self:isIssue() and self:issue() or self:pullRequest()
   local id = obj.id
   local add_query = graphql("add_issue_comment_mutation", id, comment_metadata.body)
-  gh.api.graphql {
-    f = { query = add_query },
-    opts = {
-      cb = gh.create_callback {
-        failure = function(message)
-          comment_metadata.creating = nil
-          utils.error(message)
-        end,
-        success = function(output)
-          ---@type octo.mutations.AddIssueComment
-          local resp = vim.json.decode(output)
-          local node = resp.data.addComment.commentEdge.node
-          comment_metadata.creating = nil
-          if not has_comment_metadata(self, comment_metadata) then
-            return
-          end
+  run_comment_mutation(self, comment_metadata, function(callback)
+    gh.api.graphql {
+      f = { query = add_query },
+      opts = { cb = callback },
+    }
+  end, function(output)
+    ---@type octo.mutations.AddIssueComment
+    local resp = vim.json.decode(output)
+    local node = resp.data.addComment.commentEdge.node
+    comment_metadata.creating = nil
+    if not has_comment_metadata(self, comment_metadata) then
+      return
+    end
 
-          comment_metadata.id = node.id
-          comment_metadata.savedBody = node.body
-          self:update_metadata()
-          self:refresh_signs_after_save()
-        end,
-      },
-    },
-  }
+    comment_metadata.id = node.id
+    comment_metadata.savedBody = node.body
+    if is_live_comment_metadata(self, comment_metadata) then
+      self:update_metadata()
+      self:refresh_signs_after_save()
+    end
+  end)
 end
 
 ---Replies to a review comment thread
@@ -843,60 +931,55 @@ function OctoBuffer:do_add_thread_comment(comment_metadata)
     comment_metadata.body,
     comment_metadata.reviewId
   )
-  gh.api.graphql {
-    f = { query = query },
-    opts = {
-      cb = gh.create_callback {
-        failure = function(message)
-          comment_metadata.creating = nil
-          utils.print_err(message)
-        end,
-        success = function(output)
-          ---@type octo.mutations.AddPullRequestReviewComment
-          local resp = vim.json.decode(output)
-          local resp_comment = resp.data.addPullRequestReviewComment.comment
-          local comment_end ---@type integer
-          comment_metadata.creating = nil
-          if not has_comment_metadata(self, comment_metadata) then
-            return
-          end
-          comment_metadata.id = resp_comment.id
-          comment_metadata.savedBody = resp_comment.body
-          self:update_metadata()
-          comment_end = comment_metadata.endLine
+  run_comment_mutation(self, comment_metadata, function(callback)
+    gh.api.graphql {
+      f = { query = query },
+      opts = { cb = callback },
+    }
+  end, function(output)
+    ---@type octo.mutations.AddPullRequestReviewComment
+    local resp = vim.json.decode(output)
+    local resp_comment = resp.data.addPullRequestReviewComment.comment
+    comment_metadata.creating = nil
+    if not has_comment_metadata(self, comment_metadata) then
+      return
+    end
+    comment_metadata.id = resp_comment.id
+    comment_metadata.savedBody = resp_comment.body
 
-          local threads = resp_comment.pullRequest.reviewThreads.nodes
-          local review = require("octo.reviews").get_current_review()
-          if review then
-            review:update_threads(threads)
-          end
+    local threads = resp_comment.pullRequest.reviewThreads.nodes
+    if not is_live_comment_metadata(self, comment_metadata) then
+      return
+    end
+    self:update_metadata()
+    local comment_end = comment_metadata.endLine
+    local review = require("octo.reviews").get_current_review()
+    if review then
+      review:update_threads(threads)
+    end
+    self:refresh_signs_after_save()
 
-          self:refresh_signs_after_save()
-
-          -- update thread map
-          local thread_id ---@type string
-          for _, thread in ipairs(threads) do
-            for _, c in ipairs(thread.comments.nodes) do
-              if c.id == resp_comment.id then
-                thread_id = thread.id
-                break
-              end
-            end
-          end
-          local mark_id ---@type string?
-          for existing_mark_id, thread_metadata in pairs(self.threadsMetadata) do
-            if thread_metadata.threadId == thread_id then
-              mark_id = existing_mark_id
-            end
-          end
-          if mark_id then
-            -- Keep the last visually inserted reply inside the live thread after callbacks race.
-            extend_thread_end(self, mark_id, comment_end)
-          end
-        end,
-      },
-    },
-  }
+    -- update thread map
+    local thread_id ---@type string
+    for _, thread in ipairs(threads) do
+      for _, c in ipairs(thread.comments.nodes) do
+        if c.id == resp_comment.id then
+          thread_id = thread.id
+          break
+        end
+      end
+    end
+    local mark_id ---@type string?
+    for existing_mark_id, thread_metadata in pairs(self.threadsMetadata) do
+      if thread_metadata.threadId == thread_id then
+        mark_id = existing_mark_id
+      end
+    end
+    if mark_id and comment_end then
+      -- Keep the last visually inserted reply inside the live thread after callbacks race.
+      extend_thread_end(self, mark_id, comment_end)
+    end
+  end)
 end
 
 ---Adds a new review comment thread to the current review.
@@ -950,55 +1033,50 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
       end
     end
 
-    gh.api.graphql {
-      query = mutations.add_pull_request_review_thread,
-      F = { input = input },
-      opts = {
-        cb = gh.create_callback {
-          failure = function(message)
-            comment_metadata.creating = nil
-            utils.print_err(message)
-          end,
-          success = function(output)
-            ---@type octo.mutations.AddPullRequestReviewThread
-            local resp = vim.json.decode(output).data.addPullRequestReviewThread
-            comment_metadata.creating = nil
+    run_comment_mutation(self, comment_metadata, function(callback)
+      gh.api.graphql {
+        query = mutations.add_pull_request_review_thread,
+        F = { input = input },
+        opts = { cb = callback },
+      }
+    end, function(output)
+      ---@type octo.mutations.AddPullRequestReviewThread
+      local resp = vim.json.decode(output).data.addPullRequestReviewThread
+      comment_metadata.creating = nil
+      if utils.is_blank(resp) then
+        error "GitHub returned no review thread"
+      end
 
-            if utils.is_blank(resp) then
-              utils.error "Failed to create thread"
-              return
-            end
+      -- Register new thread id
+      local new_thread
+      for _, thread in pairs(self.threadsMetadata) do
+        if tonumber(thread.threadId) == -1 then
+          new_thread = thread
+          break
+        end
+      end
 
-            -- Register new thread id
-            local threads = self.threadsMetadata
-            local new_thread = nil
-            for _, t in pairs(threads) do
-              if tonumber(t.threadId) == -1 then
-                new_thread = t
-                break
-              end
-            end
-
-            -- Register new comment data
-            local new_comment = resp.thread.comments.nodes[1]
-            if new_thread then
-              new_thread.threadId = resp.thread.id
-              new_thread.replyTo = new_comment.id
-            end
-            if has_comment_metadata(self, comment_metadata) then
-              comment_metadata.id = new_comment.id
-              comment_metadata.savedBody = new_comment.body
-              self:update_metadata()
-              local review_threads = resp.thread.pullRequest.reviewThreads.nodes
-              if review then
-                review:update_threads(review_threads)
-              end
-              self:refresh_signs_after_save()
-            end
-          end,
-        },
-      },
-    }
+      local new_comment = resp.thread.comments.nodes[1]
+      if not new_comment then
+        error "GitHub returned no review comment"
+      end
+      if new_thread then
+        new_thread.threadId = resp.thread.id
+        new_thread.replyTo = new_comment.id
+      end
+      if has_comment_metadata(self, comment_metadata) then
+        comment_metadata.id = new_comment.id
+        comment_metadata.savedBody = new_comment.body
+        if is_live_comment_metadata(self, comment_metadata) then
+          self:update_metadata()
+          local review_threads = resp.thread.pullRequest.reviewThreads.nodes
+          if review then
+            review:update_threads(review_threads)
+          end
+          self:refresh_signs_after_save()
+        end
+      end
+    end)
   elseif review_level == "COMMIT" then
     if isMultiline then
       comment_metadata.creating = nil
@@ -1079,38 +1157,31 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
         comment_metadata.path,
         position
       )
-      gh.api.graphql {
-        f = { query = query },
-        opts = {
-          cb = gh.create_callback {
-            failure = function(message)
-              comment_metadata.creating = nil
-              utils.print_err(message)
-            end,
-            success = function(output)
-              ---@type octo.mutations.AddPullRequestReviewCommitThread
-              local r = vim.json.decode(output)
-              local resp = r.data.addPullRequestReviewComment
-              comment_metadata.creating = nil
-              if not utils.is_blank(resp.comment) then
-                if has_comment_metadata(self, comment_metadata) then
-                  comment_metadata.id = resp.comment.id
-                  comment_metadata.savedBody = resp.comment.body
-                  self:update_metadata()
-                  if review then
-                    local threads = resp.comment.pullRequest.reviewThreads.nodes
-                    review:update_threads(threads)
-                  end
-                  self:refresh_signs_after_save()
-                end
-              else
-                utils.error "Failed to create thread"
-                return
-              end
-            end,
-          },
-        },
-      }
+      run_comment_mutation(self, comment_metadata, function(callback)
+        gh.api.graphql {
+          f = { query = query },
+          opts = { cb = callback },
+        }
+      end, function(output)
+        ---@type octo.mutations.AddPullRequestReviewCommitThread
+        local resp = vim.json.decode(output).data.addPullRequestReviewComment
+        comment_metadata.creating = nil
+        if utils.is_blank(resp.comment) then
+          error "GitHub returned no review comment"
+        end
+        if has_comment_metadata(self, comment_metadata) then
+          comment_metadata.id = resp.comment.id
+          comment_metadata.savedBody = resp.comment.body
+          if is_live_comment_metadata(self, comment_metadata) then
+            self:update_metadata()
+            if review then
+              local threads = resp.comment.pullRequest.reviewThreads.nodes
+              review:update_threads(threads)
+            end
+            self:refresh_signs_after_save()
+          end
+        end
+      end)
     end
   end
 end
@@ -1123,59 +1194,54 @@ function OctoBuffer:do_add_pull_request_comment(comment_metadata)
     utils.error "Please submit or discard the current review before adding a comment"
     return
   end
-  gh.run {
-    args = {
-      "api",
-      "--method",
-      "POST",
-      string.format("/repos/%s/pulls/%d/comments/%s/replies", self.repo, self.number, comment_metadata.replyToRest),
-      "-f",
-      string.format([[body=%s]], utils.escape_char(comment_metadata.body)),
-      "--jq",
-      ".",
-    },
-    headers = { headers.json },
-    cb = function(output, stderr)
-      if not utils.is_blank(stderr) then
-        comment_metadata.creating = nil
-        utils.error(stderr)
-      elseif output then
-        local resp = vim.json.decode(output)
-        comment_metadata.creating = nil
-        if not utils.is_blank(resp) then
-          if has_comment_metadata(self, comment_metadata) then
-            comment_metadata.id = resp.node_id or resp.id
-            comment_metadata.databaseId = resp.id
-            comment_metadata.savedBody = resp.body
-            comment_metadata.dirty = false
-            comment_metadata.kind = "PullRequestReviewComment"
-            comment_metadata.state = "SUBMITTED"
-            comment_metadata.replyTo = {
-              id = comment_metadata.replyTo,
-              url = string.format(
-                "https://github.com/%s/pull/%d#discussion_r%s",
-                self.repo,
-                self.number,
-                comment_metadata.replyToRest
-              ),
-            }
-            self:update_metadata()
-            local mark_id = find_thread_mark_for_reply(self, comment_metadata)
-            if mark_id and comment_metadata.endLine then
-              extend_thread_end(self, mark_id, comment_metadata.endLine)
-            end
-            self:refresh_signs_after_save()
-          end
-        else
-          utils.error "Failed to create thread"
-          return
-        end
-      else
-        comment_metadata.creating = nil
-        utils.error "Failed to create comment"
-      end
-    end,
-  }
+  run_comment_mutation(self, comment_metadata, function(callback)
+    gh.run {
+      args = {
+        "api",
+        "--method",
+        "POST",
+        string.format("/repos/%s/pulls/%d/comments/%s/replies", self.repo, self.number, comment_metadata.replyToRest),
+        "-f",
+        string.format([[body=%s]], utils.escape_char(comment_metadata.body)),
+        "--jq",
+        ".",
+      },
+      headers = { headers.json },
+      cb = callback,
+    }
+  end, function(output)
+    local resp = vim.json.decode(output)
+    if utils.is_blank(resp) or not resp.id or not resp.body then
+      error "GitHub returned no review comment"
+    end
+    comment_metadata.creating = nil
+    if not has_comment_metadata(self, comment_metadata) then
+      return
+    end
+    comment_metadata.id = resp.node_id or resp.id
+    comment_metadata.databaseId = resp.id
+    comment_metadata.savedBody = resp.body
+    comment_metadata.kind = "PullRequestReviewComment"
+    comment_metadata.state = "SUBMITTED"
+    comment_metadata.replyTo = {
+      id = comment_metadata.replyTo,
+      url = string.format(
+        "https://github.com/%s/pull/%d#discussion_r%s",
+        self.repo,
+        self.number,
+        comment_metadata.replyToRest
+      ),
+    }
+    if not is_live_comment_metadata(self, comment_metadata) then
+      return
+    end
+    self:update_metadata()
+    local mark_id = find_thread_mark_for_reply(self, comment_metadata)
+    if mark_id and comment_metadata.endLine then
+      extend_thread_end(self, mark_id, comment_metadata.endLine)
+    end
+    self:refresh_signs_after_save()
+  end)
 end
 
 ---Update a comment's metadata
@@ -1203,53 +1269,53 @@ function OctoBuffer:do_update_comment(comment_metadata, body)
   end
 
   comment_metadata.updating = true
-  gh.api.graphql {
-    f = { query = update_query },
-    opts = {
-      cb = gh.create_callback {
-        failure = function(message)
-          comment_metadata.updating = nil
-          comment_metadata.queuedBody = nil
-          self:refresh_signs_after_save()
-          utils.error(message)
-        end,
-        success = function(output)
-          ---@type octo.mutations.UpdateIssueComment|octo.mutations.UpdateDiscussionComment|octo.mutations.UpdatePullRequestReviewComment|octo.mutations.UpdatePullRequestReview
-          local resp = vim.json.decode(output)
+  run_comment_mutation(self, comment_metadata, function(callback)
+    gh.api.graphql {
+      f = { query = update_query },
+      opts = { cb = callback },
+    }
+  end, function(output)
+    ---@type octo.mutations.UpdateIssueComment|octo.mutations.UpdateDiscussionComment|octo.mutations.UpdatePullRequestReviewComment|octo.mutations.UpdatePullRequestReview
+    local resp = vim.json.decode(output)
 
-          local resp_comment ---@type { body: string }?
-          if comment_metadata.kind == "IssueComment" then
-            resp_comment = resp.data.updateIssueComment.issueComment
-          elseif comment_metadata.kind == "DiscussionComment" then
-            resp_comment = resp.data.updateDiscussionComment.comment
-          elseif comment_metadata.kind == "PullRequestReviewComment" then
-            resp_comment = resp.data.updatePullRequestReviewComment.pullRequestReviewComment
-            local threads =
-              resp.data.updatePullRequestReviewComment.pullRequestReviewComment.pullRequest.reviewThreads.nodes
-            local review = require("octo.reviews").get_current_review()
-            if review then
-              review:update_threads(threads)
-            end
-          elseif comment_metadata.kind == "PullRequestReview" then
-            resp_comment = resp.data.updatePullRequestReview.pullRequestReview
-          end
+    local resp_comment ---@type { body: string }?
+    local threads ---@type table[]?
+    if comment_metadata.kind == "IssueComment" then
+      resp_comment = resp.data.updateIssueComment.issueComment
+    elseif comment_metadata.kind == "DiscussionComment" then
+      resp_comment = resp.data.updateDiscussionComment.comment
+    elseif comment_metadata.kind == "PullRequestReviewComment" then
+      resp_comment = resp.data.updatePullRequestReviewComment.pullRequestReviewComment
+      threads = resp_comment.pullRequest.reviewThreads.nodes
+    elseif comment_metadata.kind == "PullRequestReview" then
+      resp_comment = resp.data.updatePullRequestReview.pullRequestReview
+    end
+    if not resp_comment or type(resp_comment.body) ~= "string" then
+      error "GitHub returned no updated comment body"
+    end
 
-          comment_metadata.updating = nil
-          if resp_comment and utils.trim(submitted_body) == utils.trim(resp_comment.body) then
-            comment_metadata.savedBody = resp_comment.body
-          end
-          self:update_metadata()
-          local queued_body = comment_metadata.queuedBody
-          comment_metadata.queuedBody = nil
-          self:refresh_signs_after_save()
+    comment_metadata.updating = nil
+    if utils.trim(submitted_body) == utils.trim(resp_comment.body) then
+      comment_metadata.savedBody = resp_comment.body
+    end
+    local queued_body = comment_metadata.queuedBody
+    comment_metadata.queuedBody = nil
 
-          if queued_body and queued_body ~= submitted_body then
-            self:do_update_comment(comment_metadata, queued_body)
-          end
-        end,
-      },
-    },
-  }
+    if is_live_comment_metadata(self, comment_metadata) then
+      self:update_metadata()
+      if threads then
+        local review = require("octo.reviews").get_current_review()
+        if review then
+          review:update_threads(threads)
+        end
+      end
+      self:refresh_signs_after_save()
+    end
+
+    if queued_body and queued_body ~= submitted_body then
+      self:do_update_comment(comment_metadata, queued_body)
+    end
+  end)
 end
 
 ---Update the buffer metadata
@@ -1294,7 +1360,7 @@ function OctoBuffer:has_local_changes()
   end
   if self.commentsMetadata then
     for _, comment in ipairs(self.commentsMetadata) do
-      if comment.dirty then
+      if comment.dirty or comment.creating or comment.updating then
         return true
       end
     end

@@ -1276,16 +1276,17 @@ describe("adding a top-level comment", function()
 
     require("octo.commands").add_pr_issue_or_review_thread_comment_reply()
 
-    assert.is_true(vim.wait(1000, function()
-      return startinsert_reverse_line ~= nil
-    end))
     local quote_eight_line
-    for index, line in ipairs(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)) do
-      if line == "> quote eight" then
-        quote_eight_line = index
+    assert.is_true(vim.wait(1000, function()
+      for index, line in ipairs(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)) do
+        if line == "> quote eight" then
+          quote_eight_line = index
+          break
+        end
       end
-    end
-    assert.are.equal(quote_eight_line, startinsert_reverse_line)
+      return quote_eight_line ~= nil and vim.api.nvim_win_get_cursor(0)[1] == quote_eight_line + 1
+    end))
+    assert.is_true(startinsert_called)
   end)
 
   it("replies to the top-level parent after a discussion reply is saved", function()
@@ -1713,6 +1714,530 @@ describe("adding a top-level comment", function()
 
     run_callbacks "upper"
     run_callbacks "lower"
+  end)
+
+  it("inserts a multiline quoted discussion reply without overwriting a dirty neighboring reply", function()
+    local parent_body = table.concat({ "one", "two", "three", "four", "five", "six", "seven", "eight" }, "\n")
+    local parent = make_discussion_comment("parent-id", parent_body)
+    local neighbor = make_discussion_comment("neighbor-id", "saved neighbor", { id = "parent-id" })
+    parent.replies = { totalCount = 1, nodes = { neighbor } }
+    local OctoBuffer = require("octo.model.octo-buffer").OctoBuffer
+    buffer = OctoBuffer:new {
+      bufnr = bufnr,
+      number = 8,
+      repo = "owner/repo",
+      kind = "discussion",
+      node = make_discussion { parent },
+    }
+    _G.octo_buffers[bufnr] = buffer
+    buffer:render_discussion()
+    local neighbor_metadata = buffer.commentsMetadata[2]
+    local neighbor_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(
+        bufnr,
+        constants.OCTO_COMMENT_NS,
+        neighbor_metadata.extmark,
+        { details = true }
+      )
+    )
+    vim.api.nvim_buf_set_lines(bufnr, neighbor_start, neighbor_start + 1, false, { "dirty neighboring reply" })
+    local parent_metadata = buffer.commentsMetadata[1]
+    local parent_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, parent_metadata.extmark, { details = true })
+    )
+    vim.api.nvim_win_set_cursor(0, { parent_start + 1, 0 })
+    vim.fn.confirm = function()
+      return 1
+    end
+
+    require("octo.commands").add_pr_issue_or_review_thread_comment_reply()
+    assert.is_true(vim.wait(1000, function()
+      return table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n"):find("> eight", 1, true) ~= nil
+    end))
+    buffer:update_metadata()
+
+    assert.are.equal("dirty neighboring reply", neighbor_metadata.body)
+    assert.is_true(neighbor_metadata.dirty)
+    assert.is_truthy(
+      table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n"):find("dirty neighboring reply", 1, true)
+    )
+  end)
+
+  it("saves a revert made while an update is in flight", function()
+    local gh = require "octo.gh"
+    local requests = {}
+    gh.api.graphql = function(request)
+      requests[#requests + 1] = request
+    end
+    local comment
+    for _, metadata in ipairs(buffer.commentsMetadata) do
+      if metadata.id == "new-id" then
+        comment = metadata
+      end
+    end
+    local original_body = comment.savedBody
+    local body_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, comment.extmark, { details = true })
+    )
+    vim.api.nvim_buf_set_lines(bufnr, body_start, body_start + 1, false, { "in flight body" })
+    buffer:save()
+    vim.api.nvim_buf_set_lines(bufnr, body_start, body_start + 1, false, { original_body })
+    buffer:save()
+
+    assert.are.equal(1, #requests)
+    assert.are.equal(original_body, comment.queuedBody)
+    assert.is_true(vim.bo[bufnr].modified)
+    requests[1].opts.cb(
+      vim.json.encode { data = { updateIssueComment = { issueComment = { body = "in flight body" } } } },
+      nil
+    )
+    assert.are.equal(2, #requests)
+    assert.is_true(requests[2].f.query:find("newest activity", 1, true) ~= nil)
+    requests[2].opts.cb(
+      vim.json.encode { data = { updateIssueComment = { issueComment = { body = "newest activity" } } } },
+      nil
+    )
+    buffer:update_metadata()
+    assert.is_false(comment.dirty)
+  end)
+
+  it("ignores update callbacks from a model replaced by a forced reload", function()
+    local gh = require "octo.gh"
+    local request
+    gh.api.graphql = function(value)
+      request = value
+    end
+    local comment = buffer.commentsMetadata[2]
+    local body_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, comment.extmark, { details = true })
+    )
+    vim.api.nvim_buf_set_lines(bufnr, body_start, body_start + 1, false, { "update before reload" })
+    buffer:save()
+
+    local old_buffer = buffer
+    local OctoBuffer = require("octo.model.octo-buffer").OctoBuffer
+    buffer = OctoBuffer:new {
+      bufnr = bufnr,
+      number = 17,
+      repo = "owner/repo",
+      kind = "issue",
+      node = make_issue { make_comment("new-server-id", "replacement model") },
+    }
+    _G.octo_buffers[bufnr] = buffer
+    buffer:render_issue()
+    assert.is_not.equal(old_buffer, buffer)
+
+    assert.has_no.errors(function()
+      request.opts.cb(
+        vim.json.encode { data = { updateIssueComment = { issueComment = { body = "update before reload" } } } },
+        nil
+      )
+    end)
+    assert.are.equal("update before reload", comment.savedBody)
+    assert.is_truthy(
+      table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n"):find("replacement model", 1, true)
+    )
+
+    require("octo.commands").add_pr_issue_or_review_thread_comment()
+    local draft = buffer.commentsMetadata[#buffer.commentsMetadata]
+    local draft_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, draft.extmark, { details = true })
+    )
+    vim.api.nvim_buf_set_lines(bufnr, draft_start, draft_start + 1, false, { "create before reload" })
+    buffer:save()
+    local create_request = request
+    local old_create_buffer = buffer
+    buffer = OctoBuffer:new {
+      bufnr = bufnr,
+      number = 17,
+      repo = "owner/repo",
+      kind = "issue",
+      node = make_issue { make_comment("latest-server-id", "latest replacement model") },
+    }
+    _G.octo_buffers[bufnr] = buffer
+    buffer:render_issue()
+
+    assert.has_no.errors(function()
+      create_request.opts.cb(
+        vim.json.encode {
+          data = {
+            addComment = { commentEdge = { node = { id = "created-before-reload", body = "create before reload" } } },
+          },
+        },
+        nil
+      )
+    end)
+    assert.are.equal("created-before-reload", draft.id)
+    assert.are_not.equal(old_create_buffer, _G.octo_buffers[bufnr])
+  end)
+
+  it("keeps a discussion reply below the reaction rows and preserves it when removing the last reaction", function()
+    local parent = make_discussion_comment("parent-id", "reacted parent")
+    parent.reactionGroups = {
+      { content = "THUMBS_UP", viewerHasReacted = true, users = { totalCount = 1 } },
+    }
+    local OctoBuffer = require("octo.model.octo-buffer").OctoBuffer
+    buffer = OctoBuffer:new {
+      bufnr = bufnr,
+      number = 8,
+      repo = "owner/repo",
+      kind = "discussion",
+      node = make_discussion { parent },
+    }
+    _G.octo_buffers[bufnr] = buffer
+    buffer:render_discussion()
+    local parent_metadata = buffer.commentsMetadata[1]
+    local parent_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, parent_metadata.extmark, { details = true })
+    )
+    vim.api.nvim_win_set_cursor(0, { parent_start + 1, 0 })
+    vim.fn.confirm = function()
+      return 1
+    end
+    local requests = {}
+    require("octo.gh").api.graphql = function(request)
+      requests[#requests + 1] = request
+    end
+    require("octo.commands").add_pr_issue_or_review_thread_comment()
+    local reply = buffer.commentsMetadata[#buffer.commentsMetadata]
+    local reply_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, reply.extmark, { details = true })
+    )
+    vim.api.nvim_buf_set_lines(bufnr, reply_start, reply_start + 1, false, { "surviving reply" })
+    buffer:update_metadata()
+    local reply_mark =
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, reply.extmark, { details = true })
+    assert.is_true(reply_mark[1] >= parent_metadata.reactionLine + 1)
+    vim.api.nvim_win_set_cursor(0, { parent_start + 1, 0 })
+
+    require("octo.commands").reaction_action "THUMBS_UP"
+    requests[#requests].opts.cb(
+      vim.json.encode {
+        data = {
+          removeReaction = {
+            subject = {
+              reactionGroups = { { content = "THUMBS_UP", viewerHasReacted = false, users = { totalCount = 0 } } },
+            },
+          },
+        },
+      },
+      nil
+    )
+    assert.is_not_nil(vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, reply.extmark, {})[1])
+    buffer:update_metadata()
+    assert.are.equal("surviving reply", reply.body)
+    assert.is_truthy(
+      table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n"):find("surviving reply", 1, true)
+    )
+  end)
+
+  it("reports successful submitted reply deletion without requiring an active review", function()
+    local errors = {}
+    utils.error = function(message)
+      errors[#errors + 1] = message
+    end
+    local reply = buffer.commentsMetadata[2]
+    reply.kind = "PullRequestReviewComment"
+    reply.state = "SUBMITTED"
+    reply.databaseId = 99
+    reply.replyTo = "root-id"
+    local reply_mark =
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, reply.extmark, { details = true })
+    local thread_mark = vim.api.nvim_buf_set_extmark(bufnr, constants.OCTO_THREAD_NS, reply_mark[1], 0, {
+      end_row = reply_mark[3].end_row,
+      end_col = 0,
+    })
+    buffer.threadsMetadata = { [tostring(thread_mark)] = { threadId = "thread-id", replyTo = "root-id" } }
+    require("octo.reviews").get_current_review = function()
+      return nil
+    end
+    local request
+    require("octo.gh").api.graphql = function(value)
+      request = value
+    end
+    vim.fn.confirm = function()
+      return 1
+    end
+    vim.api.nvim_win_set_cursor(0, { reply_mark[1] + 2, 0 })
+    require("octo.commands").delete_comment()
+    assert.is_not_nil(request)
+    request.opts.cb(
+      vim.json.encode {
+        data = {
+          deletePullRequestReviewComment = { pullRequestReview = { pullRequest = { reviewThreads = { nodes = {} } } } },
+        },
+      },
+      nil
+    )
+
+    assert.are.same({}, errors)
+    assert.is_nil(buffer:get_reaction_metadata(reply.id))
+  end)
+
+  it("inserts typed text exactly once in a quoted discussion reply", function()
+    local parent = make_discussion_comment("parent-id", "quoted source")
+    local OctoBuffer = require("octo.model.octo-buffer").OctoBuffer
+    buffer = OctoBuffer:new {
+      bufnr = bufnr,
+      number = 8,
+      repo = "owner/repo",
+      kind = "discussion",
+      node = make_discussion { parent },
+    }
+    _G.octo_buffers[bufnr] = buffer
+    buffer:render_discussion()
+    local parent_metadata = buffer.commentsMetadata[1]
+    local parent_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, parent_metadata.extmark, { details = true })
+    )
+    vim.api.nvim_win_set_cursor(0, { parent_start + 1, 0 })
+    vim.fn.confirm = function()
+      return 1
+    end
+    local gh = require "octo.gh"
+    local request
+    gh.api.graphql = function(value)
+      request = value
+    end
+    require("octo.commands").add_pr_issue_or_review_thread_comment_reply()
+    local quoted_line
+    for index, line in ipairs(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)) do
+      if line == "> quoted source" then
+        quoted_line = index
+      end
+    end
+    assert.is_not_nil(quoted_line)
+    assert.is_true(vim.wait(1000, function()
+      return vim.api.nvim_win_get_cursor(0)[1] == quoted_line + 1
+    end))
+    vim.api.nvim_feedkeys(
+      "ityped reply exactly once" .. vim.api.nvim_replace_termcodes("<Esc>", true, false, true),
+      "xt",
+      false
+    )
+    local draft
+    for _, metadata in ipairs(buffer.commentsMetadata) do
+      if metadata.id == -1 then
+        draft = metadata
+      end
+    end
+    buffer:update_metadata()
+    assert.are.equal(1, select(2, draft.body:gsub("typed reply exactly once", "")))
+    buffer:save()
+    assert.is_not_nil(request)
+    assert.are.equal(1, select(2, request.f.body:gsub("typed reply exactly once", "")))
+  end)
+
+  it("keeps a failed comment draft retryable for each transport and response failure", function()
+    local failure_shapes = { "sync throw", "non-zero exit", "empty stdout", "invalid JSON", "GraphQL errors" }
+    local original_error_handler = utils.error
+    local errors = {}
+    utils.error = function(message)
+      errors[#errors + 1] = message
+    end
+    for index, failure_shape in ipairs(failure_shapes) do
+      local OctoBuffer = require("octo.model.octo-buffer").OctoBuffer
+      buffer:clear()
+      buffer = OctoBuffer:new {
+        bufnr = bufnr,
+        number = 17,
+        repo = "owner/repo",
+        kind = "issue",
+        node = make_issue {},
+      }
+      _G.octo_buffers[bufnr] = buffer
+      buffer:render_issue()
+      require("octo.commands").add_pr_issue_or_review_thread_comment()
+      local draft = buffer.commentsMetadata[#buffer.commentsMetadata]
+      local body_start = utils.get_extmark_region(
+        bufnr,
+        vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, draft.extmark, { details = true })
+      )
+      local body = "failure retry " .. failure_shape
+      vim.api.nvim_buf_set_lines(bufnr, body_start, body_start + 1, false, { body })
+      local request
+      local transport_calls = 0
+      require("octo.gh").api.graphql = function(value)
+        transport_calls = transport_calls + 1
+        if failure_shape == "sync throw" then
+          error "Executable not found"
+        end
+        request = value
+      end
+      assert.has_no.errors(function()
+        buffer:save()
+      end)
+      if failure_shape ~= "sync throw" then
+        local output, stderr, status = "", "", 0
+        if failure_shape == "non-zero exit" then
+          stderr, status = "transport failed", 1
+        elseif failure_shape == "invalid JSON" then
+          output = "not JSON"
+        elseif failure_shape == "GraphQL errors" then
+          output = vim.json.encode { errors = { { message = "rejected by GitHub" } } }
+        end
+        request.opts.cb(output, stderr, status)
+      end
+      assert.are.equal(1, transport_calls)
+      assert.is_nil(draft.creating)
+      buffer:update_metadata()
+      assert.is_true(draft.dirty)
+      assert.are.equal(index, #errors)
+      assert.is_truthy(errors[index])
+      assert.is_nil(errors[index]:find("\n", 1, true))
+
+      local retry
+      require("octo.gh").api.graphql = function(value)
+        transport_calls = transport_calls + 1
+        retry = value
+      end
+      buffer:save()
+      assert.are.equal(2, transport_calls)
+      assert.is_not_nil(retry)
+      assert.are.equal(1, select(2, retry.f.query:gsub("addComment", "")))
+      retry.opts.cb(
+        vim.json.encode { data = { addComment = { commentEdge = { node = { id = "retry-" .. index, body = body } } } } },
+        "",
+        0
+      )
+      assert.are.equal("retry-" .. index, draft.id)
+      assert.is_false(draft.dirty)
+    end
+    utils.error = original_error_handler
+  end)
+
+  it("keeps failed comment updates dirty and retryable for every transport and response failure", function()
+    local failure_shapes = { "sync throw", "non-zero exit", "empty stdout", "invalid JSON", "GraphQL errors" }
+    local original_error_handler = utils.error
+    local errors = {}
+    utils.error = function(message)
+      errors[#errors + 1] = message
+    end
+    for index, failure_shape in ipairs(failure_shapes) do
+      local OctoBuffer = require("octo.model.octo-buffer").OctoBuffer
+      buffer:clear()
+      buffer = OctoBuffer:new {
+        bufnr = bufnr,
+        number = 17,
+        repo = "owner/repo",
+        kind = "issue",
+        node = make_issue { make_comment("update-id", "original body") },
+      }
+      _G.octo_buffers[bufnr] = buffer
+      buffer:render_issue()
+      local comment = buffer.commentsMetadata[1]
+      local body_start = utils.get_extmark_region(
+        bufnr,
+        vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, comment.extmark, { details = true })
+      )
+      local body = "update retry " .. failure_shape
+      vim.api.nvim_buf_set_lines(bufnr, body_start, body_start + 1, false, { body })
+      local request
+      local transport_calls = 0
+      require("octo.gh").api.graphql = function(value)
+        transport_calls = transport_calls + 1
+        if failure_shape == "sync throw" then
+          error "Executable not found"
+        end
+        request = value
+      end
+      assert.has_no.errors(function()
+        buffer:save()
+      end)
+      if failure_shape ~= "sync throw" then
+        local output, stderr, status = "", "", 0
+        if failure_shape == "non-zero exit" then
+          stderr, status = "transport failed", 1
+        elseif failure_shape == "invalid JSON" then
+          output = "not JSON"
+        elseif failure_shape == "GraphQL errors" then
+          output = vim.json.encode { errors = { { message = "update rejected by GitHub" } } }
+        end
+        request.opts.cb(output, stderr, status)
+      end
+      assert.are.equal(1, transport_calls)
+      assert.is_nil(comment.updating)
+      buffer:update_metadata()
+      assert.is_true(comment.dirty)
+      assert.is_true(vim.bo[bufnr].modified)
+      assert.are.equal(index, #errors)
+      assert.is_truthy(errors[index])
+      assert.is_nil(errors[index]:find("\n", 1, true))
+
+      local retry
+      require("octo.gh").api.graphql = function(value)
+        transport_calls = transport_calls + 1
+        retry = value
+      end
+      buffer:save()
+      assert.are.equal(2, transport_calls)
+      assert.is_not_nil(retry)
+      retry.opts.cb(
+        vim.json.encode { data = { updateIssueComment = { issueComment = { id = "update-id", body = body } } } },
+        "",
+        0
+      )
+      assert.are.equal(body, comment.savedBody)
+      assert.is_false(comment.dirty)
+    end
+    utils.error = original_error_handler
+  end)
+
+  it("explains the pending-review restriction for a failed submitted reply", function()
+    local original_error_handler = utils.error
+    local errors = {}
+    utils.error = function(message)
+      errors[#errors + 1] = message
+    end
+    local reply = buffer.commentsMetadata[2]
+    reply.id = -1
+    reply.kind = "PullRequestReviewComment"
+    reply.state = "SUBMITTED"
+    reply.replyTo = "root-id"
+    reply.replyToRest = "42"
+    require("octo.reviews").get_current_review = function()
+      return nil
+    end
+    local request
+    require("octo.gh").run = function(value)
+      request = value
+    end
+    local body_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, reply.extmark, { details = true })
+    )
+    vim.api.nvim_buf_set_lines(bufnr, body_start, body_start + 1, false, { "reply blocked by review" })
+    buffer:save()
+    assert.is_not_nil(request)
+    request.cb("", "HTTP 422 user_id can only have one pending review per pull request", 1)
+
+    assert.is_true(#errors > 0)
+    assert.is_truthy(errors[#errors]:find("pending review", 1, true))
+    buffer:update_metadata()
+    assert.is_true(reply.dirty)
+    assert.is_nil(reply.creating)
+    utils.error = original_error_handler
+  end)
+
+  it("does not make a comment editable when viewerCanUpdate is false", function()
+    local metadata = buffer.commentsMetadata[1]
+    metadata.viewerCanUpdate = false
+    local body_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, metadata.extmark, { details = true })
+    )
+    vim.api.nvim_win_set_cursor(0, { body_start + 1, 0 })
+    local attachments = require "octo.attachments"
+    local target = attachments.capture_target(buffer, metadata)
+    assert.is_nil(target)
   end)
 
   it("keeps appending at the bottom with oldest_first", function()
