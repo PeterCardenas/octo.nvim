@@ -17,6 +17,8 @@ local ReviewThread = require("octo.reviews.thread").ReviewThread
 ---@field id string|-1
 ---@field threads octo.ReviewThread[]
 ---@field files FileEntry[]
+---@field thread_snapshot_sequence integer
+---@field applied_thread_snapshot_sequence integer
 ---@field layout Layout
 ---@field pull_request PullRequest
 local Review = {}
@@ -40,13 +42,15 @@ function Review:new(pull_request)
     id = default_id,
     threads = {},
     files = {},
+    thread_snapshot_sequence = 0,
+    applied_thread_snapshot_sequence = 0,
   }
   setmetatable(this, self)
   return this
 end
 
 ---Creates a new review
----@param callback fun(obj: octo.mutations.StartReview): nil
+---@param callback fun(obj: octo.mutations.StartReview, thread_snapshot_sequence: integer): nil
 ---@param on_error? fun(message: string): nil
 function Review:create(callback, on_error, originating_layout, commit_oid)
   local function report_error(message)
@@ -77,6 +81,7 @@ function Review:create(callback, on_error, originating_layout, commit_oid)
       return
     end
     local query = graphql("start_review_mutation", self.pull_request.id, commit_oid)
+    local thread_snapshot_sequence = self:next_thread_snapshot_sequence()
     gh.api.graphql {
       f = { query = query },
       opts = {
@@ -88,7 +93,7 @@ function Review:create(callback, on_error, originating_layout, commit_oid)
               return
             end
             local resp = vim.json.decode(output)
-            callback(resp)
+            callback(resp, thread_snapshot_sequence)
           end,
         },
       },
@@ -97,9 +102,10 @@ function Review:create(callback, on_error, originating_layout, commit_oid)
 end
 
 ---Get review threads without starting a review.
----@param callback fun(obj: octo.queries.ReviewThreads): nil
+---@param callback fun(obj: octo.queries.ReviewThreads, thread_snapshot_sequence: integer): nil
 ---@param on_error? fun(message: string): nil
 function Review:populate_threads(callback, on_error)
+  local thread_snapshot_sequence = self:next_thread_snapshot_sequence()
   gh.api.graphql {
     query = queries.review_threads,
     F = { owner = self.pull_request.owner, name = self.pull_request.name, number = self.pull_request.number },
@@ -115,7 +121,7 @@ function Review:populate_threads(callback, on_error)
         end,
         success = function(output)
           local resp = vim.json.decode(output)
-          callback(resp)
+          callback(resp, thread_snapshot_sequence)
         end,
       },
     },
@@ -127,7 +133,7 @@ function Review:browse()
   if not layout then
     return
   end
-  self:populate_threads(function(resp)
+  self:populate_threads(function(resp, thread_snapshot_sequence)
     if not self:is_loading_layout(layout) then
       return
     end
@@ -136,7 +142,7 @@ function Review:browse()
       self:fail_loading(layout, "Pull request revision changed while loading review; reopen the review")
       return
     end
-    self:update_threads(pull_request.reviewThreads.nodes)
+    self:update_threads(pull_request.reviewThreads.nodes, thread_snapshot_sequence)
   end, function(message)
     self:fail_loading(layout, "Failed to load review threads: " .. message)
   end)
@@ -149,20 +155,21 @@ function Review:start()
     return
   end
   local commit_oid = self.pull_request.head_oid
-  self:create(function(resp)
+  self:create(function(resp, thread_snapshot_sequence)
     self.id = resp.data.addPullRequestReview.pullRequestReview.id
     require("octo.reviews").close_browse_reviews_for_pull_request(self.pull_request)
     local threads = resp.data.addPullRequestReview.pullRequestReview.pullRequest.reviewThreads.nodes
-    self:update_threads(threads)
+    self:update_threads(threads, thread_snapshot_sequence)
   end, function(message)
     self:fail_loading(layout, "Failed to start review: " .. message)
   end, layout, commit_oid)
 end
 
 ---Retrieves existing review
----@param callback fun(obj: octo.queries.PendingReviewThreads): nil
+---@param callback fun(obj: octo.queries.PendingReviewThreads, thread_snapshot_sequence: integer): nil
 ---@param on_error? fun(message: string): nil
 function Review:retrieve(callback, on_error)
+  local thread_snapshot_sequence = self:next_thread_snapshot_sequence()
   gh.api.graphql {
     query = queries.pending_review_threads,
     F = { owner = self.pull_request.owner, name = self.pull_request.name, number = self.pull_request.number },
@@ -178,7 +185,7 @@ function Review:retrieve(callback, on_error)
         end,
         success = function(output)
           local resp = vim.json.decode(output)
-          callback(resp)
+          callback(resp, thread_snapshot_sequence)
         end,
       },
     },
@@ -195,10 +202,10 @@ local function get_viewer_pending_review_id(review_nodes)
   end
 end
 
----@param callback fun(review_id: string | nil, threads: octo.ReviewThread[]): nil
+---@param callback fun(review_id: string | nil, threads: octo.ReviewThread[], thread_snapshot_sequence: integer): nil
 ---@param on_error? fun(message: string): nil
 function Review:retrieve_pending_state(callback, on_error)
-  self:retrieve(function(resp)
+  self:retrieve(function(resp, thread_snapshot_sequence)
     local pull_request = resp.data.repository.pullRequest
     if not matches_pull_request_snapshot(self.pull_request, pull_request) then
       local message = "Pull request revision changed while loading review; reopen the review"
@@ -209,17 +216,22 @@ function Review:retrieve_pending_state(callback, on_error)
       end
       return
     end
-    callback(get_viewer_pending_review_id(pull_request.reviews.nodes), pull_request.reviewThreads.nodes)
+    callback(
+      get_viewer_pending_review_id(pull_request.reviews.nodes),
+      pull_request.reviewThreads.nodes,
+      thread_snapshot_sequence
+    )
   end, on_error)
 end
 
 ---@param review Review
 ---@param review_id string
 ---@param threads octo.ReviewThread[]
-local function initiate_pending_review(review, review_id, threads)
+---@param thread_snapshot_sequence integer
+local function initiate_pending_review(review, review_id, threads, thread_snapshot_sequence)
   review.id = review_id
   require("octo.reviews").close_browse_reviews_for_pull_request(review.pull_request)
-  review:update_threads(threads)
+  review:update_threads(threads, thread_snapshot_sequence)
 end
 
 -- Resumes an existing review
@@ -228,7 +240,7 @@ function Review:resume()
   if not layout then
     return
   end
-  self:retrieve_pending_state(function(review_id, threads)
+  self:retrieve_pending_state(function(review_id, threads, thread_snapshot_sequence)
     if not self:is_loading_layout(layout) then
       return
     end
@@ -237,7 +249,7 @@ function Review:resume()
       return
     end
 
-    initiate_pending_review(self, review_id, threads)
+    initiate_pending_review(self, review_id, threads, thread_snapshot_sequence)
   end, function(message)
     self:fail_loading(layout, "Failed to retrieve pending review: " .. message)
   end)
@@ -249,7 +261,7 @@ function Review:start_or_resume()
   if not layout then
     return
   end
-  self:retrieve_pending_state(function(review_id, threads)
+  self:retrieve_pending_state(function(review_id, threads, thread_snapshot_sequence)
     if not self:is_loading_layout(layout) then
       return
     end
@@ -260,7 +272,7 @@ function Review:start_or_resume()
     end
 
     utils.info "Resuming review"
-    initiate_pending_review(self, review_id, threads)
+    initiate_pending_review(self, review_id, threads, thread_snapshot_sequence)
   end, function(message)
     self:fail_loading(layout, "Failed to retrieve pending review: " .. message)
   end)
@@ -531,8 +543,20 @@ function Review:discard(opts)
   }
 end
 
+---@return integer
+function Review:next_thread_snapshot_sequence()
+  self.thread_snapshot_sequence = (self.thread_snapshot_sequence or 0) + 1
+  return self.thread_snapshot_sequence
+end
+
 ---@param threads octo.ReviewThread[]
-function Review:update_threads(threads)
+---@param sequence? integer
+function Review:update_threads(threads, sequence)
+  sequence = sequence or self:next_thread_snapshot_sequence()
+  if sequence < (self.applied_thread_snapshot_sequence or 0) then
+    return
+  end
+  self.applied_thread_snapshot_sequence = sequence
   self.threads = {}
   for _, thread in ipairs(threads) do
     if thread.subjectType == "FILE" then

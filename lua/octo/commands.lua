@@ -28,6 +28,14 @@ OctoLastCmdOpts = nil
 local M = {}
 
 -- Helper function to extract hostname from octo:// buffer URL
+---@param review Review?
+---@return integer?
+local function reserve_review_thread_snapshot(review)
+  if review and type(review.next_thread_snapshot_sequence) == "function" then
+    return review:next_thread_snapshot_sequence()
+  end
+end
+
 local function get_hostname_from_buffer(bufnr)
   local ok, bufname = pcall(vim.api.nvim_buf_get_name, bufnr or vim.api.nvim_get_current_buf())
   if not ok then
@@ -1586,6 +1594,7 @@ function M.delete_comment()
   local target_id = comment.id
   local target_extmark = comment.extmark
   local originating_review = comment.kind == "PullRequestReviewComment" and reviews.get_current_review() or nil
+  local thread_snapshot_sequence = reserve_review_thread_snapshot(originating_review)
   local function remove_comment_from_buffer()
     local current_buffer = _G.octo_buffers and _G.octo_buffers[buffer.bufnr]
     if current_buffer then
@@ -1605,6 +1614,19 @@ function M.delete_comment()
       comment = live_comment
     elseif comment.extmark ~= target_extmark then
       return false
+    end
+
+    if
+      tonumber(comment.id) ~= -1
+      and (
+        comment.dirty
+        or comment.creating
+        or comment.updating
+        or comment.queuedBody
+        or (type(comment.body) == "string" and comment.body ~= comment.savedBody)
+      )
+    then
+      return true
     end
 
     local mark =
@@ -1635,9 +1657,107 @@ function M.delete_comment()
     return true
   end
 
-  local function close_review_thread_buffer()
+  local function remove_review_thread_section(thread_id)
+    if not vim.api.nvim_buf_is_valid(buffer.bufnr) then
+      return false
+    end
+
+    local thread_mark_id ---@type integer?
+    local thread_mark
+    for mark_id, metadata in pairs(buffer.threadsMetadata or {}) do
+      if tostring(metadata.threadId) == tostring(thread_id) then
+        local numeric_mark_id = tonumber(mark_id)
+        if numeric_mark_id then
+          thread_mark = vim.api.nvim_buf_get_extmark_by_id(
+            buffer.bufnr,
+            constants.OCTO_THREAD_NS,
+            numeric_mark_id,
+            { details = true }
+          )
+          if thread_mark[1] and thread_mark[3] then
+            thread_mark_id = numeric_mark_id
+            break
+          end
+        end
+      end
+    end
+    if not thread_mark_id or not thread_mark or not thread_mark[3].end_row then
+      return false
+    end
+
+    local start_row = thread_mark[1]
+    local end_row = thread_mark[3].end_row
+    local comments_in_section = {}
+    for _, candidate in ipairs(buffer.commentsMetadata or {}) do
+      local mark = vim.api.nvim_buf_get_extmark_by_id(
+        buffer.bufnr,
+        constants.OCTO_COMMENT_NS,
+        candidate.extmark,
+        { details = true }
+      )
+      if mark[1] and mark[1] >= start_row and mark[1] < end_row then
+        if
+          candidate.dirty
+          or candidate.creating
+          or candidate.updating
+          or candidate.queuedBody
+          or (type(candidate.body) == "string" and candidate.body ~= candidate.savedBody)
+        then
+          return false
+        end
+        table.insert(comments_in_section, candidate)
+      end
+    end
+
+    for _, candidate in ipairs(comments_in_section) do
+      vim.api.nvim_buf_del_extmark(buffer.bufnr, constants.OCTO_COMMENT_NS, candidate.extmark)
+      if candidate.vtExtmark then
+        vim.api.nvim_buf_del_extmark(buffer.bufnr, constants.OCTO_COMMENT_VT_NS, candidate.vtExtmark)
+      end
+    end
+    local removed_extmarks = {}
+    for _, candidate in ipairs(comments_in_section) do
+      removed_extmarks[candidate.extmark] = true
+    end
+    local remaining_comments = {}
+    for _, candidate in ipairs(buffer.commentsMetadata or {}) do
+      if not removed_extmarks[candidate.extmark] then
+        table.insert(remaining_comments, candidate)
+      end
+    end
+    buffer.commentsMetadata = remaining_comments
+
+    vim.api.nvim_buf_del_extmark(buffer.bufnr, constants.OCTO_THREAD_NS, thread_mark_id)
+    buffer.threadsMetadata[tostring(thread_mark_id)] = nil
+    vim.api.nvim_buf_clear_namespace(buffer.bufnr, constants.OCTO_COMMENT_VT_NS, start_row, end_row)
+    vim.api.nvim_buf_clear_namespace(buffer.bufnr, constants.OCTO_REACTIONS_VT_NS, start_row, end_row)
+    vim.api.nvim_buf_set_lines(buffer.bufnr, start_row, end_row, false, {})
+    return true
+  end
+
+  local function close_review_thread_buffer(ignored_thread_id, ignored_comment_extmark, buffer_was_modified)
     local review = originating_review
-    if not review or not review.layout then
+    if not review or not review.layout or not vim.api.nvim_buf_is_valid(buffer.bufnr) then
+      return false
+    end
+
+    for mark_id, metadata in pairs(buffer.threadsMetadata or {}) do
+      if tostring(metadata.threadId) ~= tostring(ignored_thread_id) then
+        return false
+      end
+      if not ignored_thread_id or not tonumber(mark_id) then
+        return false
+      end
+    end
+    for _, candidate in ipairs(buffer.commentsMetadata or {}) do
+      if candidate.extmark ~= ignored_comment_extmark then
+        return false
+      end
+    end
+    if buffer_was_modified == nil then
+      buffer_was_modified = vim.bo[buffer.bufnr].modified
+    end
+    if buffer_was_modified then
       return false
     end
 
@@ -1652,7 +1772,7 @@ function M.delete_comment()
           and vim.api.nvim_win_get_buf(thread_win) == buffer.bufnr
         then
           vim.api.nvim_win_set_buf(thread_win, original_buf)
-          pcall(vim.api.nvim_buf_delete, buffer.bufnr, { force = true })
+          pcall(vim.api.nvim_buf_delete, buffer.bufnr, {})
           file:place_signs()
           file:show_diff()
           return true
@@ -1665,7 +1785,8 @@ function M.delete_comment()
 
   if tonumber(comment.id) == -1 then
     if comment.kind == "PullRequestReviewComment" and buffer:isReviewThread() and utils.is_blank(comment.replyTo) then
-      close_review_thread_buffer()
+      local thread = buffer:get_thread_at_cursor()
+      close_review_thread_buffer(thread and thread.threadId, comment.extmark)
       return
     end
 
@@ -1699,6 +1820,7 @@ function M.delete_comment()
         success = function(output)
           -- TODO: deleting the last review thread comment, it deletes the whole thread and review
           -- In issue buffers, we should hide the thread snippet
+          local buffer_was_modified = vim.api.nvim_buf_is_valid(buffer.bufnr) and vim.bo[buffer.bufnr].modified
           local resp = vim.json.decode(output)
 
           if not remove_comment_from_buffer() then
@@ -1723,18 +1845,19 @@ function M.delete_comment()
                 end
               end
               if review_was_deleted then
-                review:create(function(resp)
+                review:update_threads(threads, thread_snapshot_sequence)
+                review:create(function(resp, thread_snapshot_sequence)
                   review.id = resp.data.addPullRequestReview.pullRequestReview.id
                   local updated_threads =
                     resp.data.addPullRequestReview.pullRequestReview.pullRequest.reviewThreads.nodes
-                  review:update_threads(updated_threads)
+                  review:update_threads(updated_threads, thread_snapshot_sequence)
                 end)
               else
-                review:update_threads(threads)
+                review:update_threads(threads, thread_snapshot_sequence)
               end
             else
               -- The thread list belongs to the PR, even when deleting a submitted review comment.
-              review:update_threads(threads)
+              review:update_threads(threads, thread_snapshot_sequence)
             end
 
             local thread_was_deleted = true
@@ -1745,13 +1868,18 @@ function M.delete_comment()
               end
             end
             if thread_was_deleted then
-              close_review_thread_buffer()
-              return
+              remove_review_thread_section(threadId)
+              if close_review_thread_buffer(nil, nil, buffer_was_modified) then
+                return
+              end
             end
           end
 
           if vim.api.nvim_buf_is_valid(buffer.bufnr) then
             buffer:refresh_signs_after_save()
+            if buffer_was_modified then
+              vim.bo[buffer.bufnr].modified = true
+            end
           end
         end,
       },
@@ -1804,7 +1932,9 @@ end
 ---@param thread octo.mutations.ResolveReviewThread.thread|octo.mutations.UnresolveReviewThread.thread
 ---@param thread_id string
 ---@param thread_line integer
-local function update_review_thread_header(bufnr, thread, thread_id, thread_line)
+---@param review Review?
+---@param thread_snapshot_sequence integer?
+local function update_review_thread_header(bufnr, thread, thread_id, thread_line, review, thread_snapshot_sequence)
   local start_line = thread.originalStartLine ~= vim.NIL and thread.originalStartLine or thread.originalLine
   local end_line = thread.originalLine
   local commit_id = ""
@@ -1823,9 +1953,8 @@ local function update_review_thread_header(bufnr, thread, thread_id, thread_line
     subjectType = thread.subjectType,
   }, thread_line - 2)
   local threads = thread.pullRequest.reviewThreads.nodes
-  local review = reviews.get_current_review()
   if review then
-    review:update_threads(threads)
+    review:update_threads(threads, thread_snapshot_sequence)
   end
 end
 
@@ -1842,6 +1971,8 @@ function M.resolve_thread()
   end
   local thread_id = _thread.threadId
   local thread_line = _thread.bufferStartLine
+  local originating_review = reviews.get_current_review()
+  local thread_snapshot_sequence = reserve_review_thread_snapshot(originating_review)
   local query = graphql("resolve_review_thread_mutation", thread_id)
   gh.api.graphql {
     f = { query = query },
@@ -1852,7 +1983,14 @@ function M.resolve_thread()
           local resp = vim.json.decode(output)
           local thread = resp.data.resolveReviewThread.thread
           if thread.isResolved then
-            update_review_thread_header(buffer.bufnr, thread, thread_id, thread_line)
+            update_review_thread_header(
+              buffer.bufnr,
+              thread,
+              thread_id,
+              thread_line,
+              originating_review,
+              thread_snapshot_sequence
+            )
             --vim.cmd(string.format("%d,%dfoldclose", thread_line, thread_line))
           end
         end,
@@ -1873,6 +2011,8 @@ function M.unresolve_thread()
   end
   local thread_id = _thread.threadId
   local thread_line = _thread.bufferStartLine
+  local originating_review = reviews.get_current_review()
+  local thread_snapshot_sequence = reserve_review_thread_snapshot(originating_review)
   local query = graphql("unresolve_review_thread_mutation", thread_id)
   gh.api.graphql {
     f = { query = query },
@@ -1883,7 +2023,14 @@ function M.unresolve_thread()
           local resp = vim.json.decode(output)
           local thread = resp.data.unresolveReviewThread.thread
           if not thread.isResolved then
-            update_review_thread_header(buffer.bufnr, thread, thread_id, thread_line)
+            update_review_thread_header(
+              buffer.bufnr,
+              thread,
+              thread_id,
+              thread_line,
+              originating_review,
+              thread_snapshot_sequence
+            )
           end
         end,
       },

@@ -82,6 +82,14 @@ local function validate_created_comment(id, body)
   end
 end
 
+---@param review Review?
+---@return integer?
+local function reserve_review_thread_snapshot(review)
+  if review and type(review.next_thread_snapshot_sequence) == "function" then
+    return review:next_thread_snapshot_sequence()
+  end
+end
+
 ---@param self OctoBuffer
 ---@param metadata CommentMetadata
 ---@param originating_review? Review
@@ -958,6 +966,7 @@ end
 function OctoBuffer:do_add_thread_comment(comment_metadata)
   -- Keep late thread reconciliation on the review that dispatched this mutation.
   local originating_review = require("octo.reviews").get_current_review()
+  local thread_snapshot_sequence = reserve_review_thread_snapshot(originating_review)
   -- create new thread reply
   local query = graphql(
     "add_pull_request_review_comment_mutation",
@@ -993,7 +1002,7 @@ function OctoBuffer:do_add_thread_comment(comment_metadata)
     self:update_metadata()
     local comment_end = comment_metadata.endLine
     if originating_review then
-      originating_review:update_threads(threads)
+      originating_review:update_threads(threads, thread_snapshot_sequence)
     end
     self:refresh_signs_after_save()
 
@@ -1039,6 +1048,7 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
     return
   end
   local review_level = review:get_level()
+  local thread_snapshot_sequence = reserve_review_thread_snapshot(review)
   local isMultiline = true
   if comment_metadata.snippetStartLine == comment_metadata.snippetEndLine then
     isMultiline = false
@@ -1110,7 +1120,7 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
           self:update_metadata()
           local review_threads = resp.thread.pullRequest.reviewThreads.nodes
           if review then
-            review:update_threads(review_threads)
+            review:update_threads(review_threads, thread_snapshot_sequence)
           end
           self:refresh_signs_after_save()
         end
@@ -1212,13 +1222,35 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
         validate_created_comment(resp_comment.id, resp_comment.body)
         comment_metadata.creating = nil
         if has_comment_metadata(self, comment_metadata) then
+          local threads = resp_comment.pullRequest.reviewThreads.nodes
+          local created_thread
+          for _, thread in ipairs(threads) do
+            for _, created_comment in ipairs(thread.comments.nodes) do
+              if created_comment.id == resp_comment.id then
+                created_thread = thread
+                break
+              end
+            end
+            if created_thread then
+              break
+            end
+          end
+          if created_thread then
+            for _, thread_metadata in pairs(self.threadsMetadata) do
+              if tonumber(thread_metadata.threadId) == -1 then
+                thread_metadata.threadId = created_thread.id
+                thread_metadata.replyTo = resp_comment.id
+                break
+              end
+            end
+          end
+
           comment_metadata.id = resp_comment.id
           comment_metadata.savedBody = resp_comment.body
           if is_live_comment_metadata(self, comment_metadata) then
             self:update_metadata()
             if review then
-              local threads = resp_comment.pullRequest.reviewThreads.nodes
-              review:update_threads(threads)
+              review:update_threads(threads, thread_snapshot_sequence)
             end
             self:refresh_signs_after_save()
           end
@@ -1305,6 +1337,7 @@ function OctoBuffer:do_update_comment(comment_metadata, body, originating_review
   end
 
   local submitted_body = body or comment_metadata.body
+  local thread_snapshot_sequence = reserve_review_thread_snapshot(originating_review)
   local update_query ---@type string?
   if comment_metadata.kind == "IssueComment" then
     update_query = graphql("update_issue_comment_mutation", comment_metadata.id, submitted_body)
@@ -1355,7 +1388,7 @@ function OctoBuffer:do_update_comment(comment_metadata, body, originating_review
     if is_live_comment_metadata(self, comment_metadata) then
       self:update_metadata()
       if threads and originating_review then
-        originating_review:update_threads(threads)
+        originating_review:update_threads(threads, thread_snapshot_sequence)
       end
     end
 
