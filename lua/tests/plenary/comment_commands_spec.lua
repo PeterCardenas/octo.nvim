@@ -905,6 +905,37 @@ describe("adding a top-level comment", function()
     assert.is_nil(lines:find("discard this pre-reload draft", 1, true))
   end)
 
+  it("keeps text typed after confirming a saved-comment deletion when marker columns are disabled", function()
+    config.values.ui.use_signcolumn = false
+    config.values.ui.use_statuscolumn = false
+    local comment = buffer.commentsMetadata[2]
+    local original_body = comment.body
+    local comment_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, comment.extmark, { details = true })
+    )
+    local request
+    require("octo.gh").api.graphql = function(value)
+      request = value
+    end
+    vim.fn.confirm = function()
+      return 1
+    end
+    vim.api.nvim_win_set_cursor(0, { comment_start + 1, 0 })
+
+    require("octo.commands").delete_comment()
+    assert.is_not_nil(request)
+    vim.api.nvim_buf_set_lines(bufnr, comment_start, comment_start + 1, false, { "typed after confirmation" })
+    request.opts.cb(vim.json.encode { data = { deleteIssueComment = {} } }, nil)
+
+    buffer:update_metadata()
+    assert.is_true(vim.tbl_contains(buffer.commentsMetadata, comment))
+    assert.are.equal("typed after confirmation", comment.body)
+    assert.are.equal(original_body, comment.savedBody)
+    assert.is_true(comment.dirty)
+    assert.is_true(vim.bo[bufnr].modified)
+  end)
+
   it("deletes the saved comment at its live extmark after a newer draft is inserted", function()
     local gh = require "octo.gh"
     local delete_request
@@ -2505,6 +2536,69 @@ describe("adding a top-level comment", function()
     )
   end)
 
+  it("removes an edited unsaved top-level review draft before deciding to close its pane", function()
+    local writers = require "octo.ui.writers"
+    buffer:clear()
+    buffer.commentsMetadata = {}
+    buffer.threadsMetadata = {}
+    buffer.ready = true
+    buffer.kind = "reviewthread"
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "" })
+    writers.insert_comment(bufnr, {
+      id = -1,
+      author = { login = "author" },
+      createdAt = "2026-01-01T00:00:00Z",
+      body = "initial draft",
+      viewerCanUpdate = true,
+      viewerCanDelete = true,
+      viewerDidAuthor = true,
+      reactionGroups = {},
+      state = "PENDING",
+      pullRequestReview = { id = "active-review" },
+      path = "file.lua",
+      diffSide = "RIGHT",
+      start_line = 1,
+      end_line = 1,
+      subjectType = "LINE",
+    }, "PullRequestReviewComment", 1)
+    local draft = buffer.commentsMetadata[1]
+    local draft_mark =
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, draft.extmark, { details = true })
+    local draft_start = utils.get_extmark_region(bufnr, draft_mark)
+    vim.api.nvim_buf_set_lines(bufnr, draft_start, draft_start + 1, false, { "edited unsaved review draft" })
+    buffer:update_metadata()
+    assert.is_true(draft.dirty)
+    local thread_mark = vim.api.nvim_buf_set_extmark(bufnr, constants.OCTO_THREAD_NS, draft_mark[1], 0, {
+      end_row = draft_mark[3].end_row,
+      end_col = 0,
+    })
+    buffer.threadsMetadata = { [tostring(thread_mark)] = { threadId = "draft-thread" } }
+
+    local original_buf = vim.api.nvim_create_buf(false, true)
+    local winid = vim.api.nvim_get_current_win()
+    local file = {
+      left_winid = winid,
+      left_bufid = original_buf,
+      place_signs = function() end,
+      show_diff = function() end,
+    }
+    local review = { id = "active-review", layout = { files = { file } } }
+    require("octo.reviews").get_current_review = function()
+      return review
+    end
+    vim.fn.confirm = function()
+      return 1
+    end
+    vim.api.nvim_win_set_cursor(0, { draft_start + 1, 0 })
+
+    require("octo.commands").delete_comment()
+
+    assert.is_false(vim.tbl_contains(buffer.commentsMetadata, draft))
+    assert.is_false(vim.api.nvim_buf_is_valid(bufnr))
+    assert.are.equal(original_buf, vim.api.nvim_win_get_buf(winid))
+    pcall(vim.api.nvim_buf_delete, original_buf, { force = true })
+  end)
+
   it("refreshes and closes a deleted submitted thread while another review comment is pending", function()
     local comment = buffer.commentsMetadata[2]
     buffer.commentsMetadata = { comment }
@@ -2586,15 +2680,77 @@ describe("adding a top-level comment", function()
   end)
 
   it("keeps other overlapping threads and unsaved edits in a shared pane after deleting one thread", function()
+    local writers = require "octo.ui.writers"
+    buffer:clear()
+    buffer.commentsMetadata = {}
+    buffer.threadsMetadata = {}
+    buffer.ready = true
+    buffer.kind = "reviewthread"
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "" })
+
+    local function make_review_thread(thread_id, path, comment_id, body)
+      return {
+        id = thread_id,
+        path = path,
+        diffSide = "RIGHT",
+        subjectType = "LINE",
+        originalLine = 12,
+        originalStartLine = 12,
+        line = 12,
+        startLine = 12,
+        isOutdated = false,
+        isResolved = false,
+        resolvedBy = vim.NIL,
+        isCollapsed = false,
+        comments = {
+          nodes = {
+            {
+              id = comment_id,
+              databaseId = 99,
+              body = body,
+              diffHunk = "@@ -12,1 +12,1 @@\n-old line\n+new line",
+              createdAt = "2026-01-01T00:00:00Z",
+              lastEditedAt = vim.NIL,
+              author = { login = "author" },
+              viewerDidAuthor = true,
+              viewerCanUpdate = true,
+              viewerCanDelete = true,
+              state = "SUBMITTED",
+              reactionGroups = {},
+              originalCommit = { abbreviatedOid = "abcdef" },
+              pullRequestReview = { id = "submitted-review" },
+              path = path,
+              diffSide = "RIGHT",
+            },
+          },
+        },
+      }
+    end
+
+    local deleted_thread = make_review_thread("deleted-thread", "deleted.lua", "deleted-comment", "oldest activity")
+    local surviving_thread =
+      make_review_thread("surviving-thread", "surviving.lua", "surviving-comment", "newest activity")
+    writers.write_threads(bufnr, { deleted_thread, surviving_thread })
+    local function thread_headers()
+      local headers = {}
+      for _, mark in
+        ipairs(vim.api.nvim_buf_get_extmarks(bufnr, constants.OCTO_THREAD_HEADER_VT_NS, 0, -1, { details = true }))
+      do
+        local chunks = {}
+        for _, chunk in ipairs(mark[4].virt_text or {}) do
+          chunks[#chunks + 1] = chunk[1]
+        end
+        headers[#headers + 1] = table.concat(chunks)
+      end
+      return headers
+    end
+    local rendered_headers = thread_headers()
+    assert.are.equal(2, #rendered_headers)
+    assert.is_truthy(table.concat(rendered_headers, "\n"):find("deleted.lua", 1, true))
+    assert.is_truthy(table.concat(rendered_headers, "\n"):find("surviving.lua", 1, true))
+    buffer:update_metadata()
     local deleted_comment = buffer.commentsMetadata[1]
     local surviving_comment = buffer.commentsMetadata[2]
-    for _, comment in ipairs { deleted_comment, surviving_comment } do
-      comment.kind = "PullRequestReviewComment"
-      comment.state = "SUBMITTED"
-      comment.databaseId = 99
-      comment.replyTo = "root-id"
-      comment.reviewId = "submitted-review"
-    end
 
     local surviving_mark = vim.api.nvim_buf_get_extmark_by_id(
       bufnr,
@@ -2615,25 +2771,6 @@ describe("adding a top-level comment", function()
 
     local deleted_mark =
       vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, deleted_comment.extmark, { details = true })
-    local deleted_thread_mark = vim.api.nvim_buf_set_extmark(bufnr, constants.OCTO_THREAD_NS, deleted_mark[1], 0, {
-      end_row = deleted_mark[3].end_row,
-      end_col = 0,
-    })
-    local surviving_mark = vim.api.nvim_buf_get_extmark_by_id(
-      bufnr,
-      constants.OCTO_COMMENT_NS,
-      surviving_comment.extmark,
-      { details = true }
-    )
-    local surviving_thread_mark = vim.api.nvim_buf_set_extmark(bufnr, constants.OCTO_THREAD_NS, surviving_mark[1], 0, {
-      end_row = surviving_mark[3].end_row,
-      end_col = 0,
-    })
-    buffer.kind = "reviewthread"
-    buffer.threadsMetadata = {
-      [tostring(deleted_thread_mark)] = { threadId = "deleted-thread", replyTo = "deleted-root", line = 12 },
-      [tostring(surviving_thread_mark)] = { threadId = "surviving-thread", replyTo = "surviving-root", line = 12 },
-    }
 
     local original_buf = vim.api.nvim_create_buf(false, true)
     local winid = vim.api.nvim_get_current_win()
@@ -2699,9 +2836,17 @@ describe("adding a top-level comment", function()
     )
     local remaining_lines = table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n")
     assert.is_nil(remaining_lines:find("oldest activity", 1, true))
+    local remaining_headers = thread_headers()
+    assert.are.equal(1, #remaining_headers)
+    assert.is_truthy(remaining_headers[1]:find("surviving.lua", 1, true))
+    assert.is_nil(remaining_headers[1]:find("deleted.lua", 1, true))
     assert.is_true(vim.bo[bufnr].modified)
-    assert.is_nil(buffer.threadsMetadata[tostring(deleted_thread_mark)])
-    assert.is_not_nil(buffer.threadsMetadata[tostring(surviving_thread_mark)])
+    local remaining_thread_ids = {}
+    for _, metadata in pairs(buffer.threadsMetadata) do
+      remaining_thread_ids[tostring(metadata.threadId)] = true
+    end
+    assert.is_nil(remaining_thread_ids["deleted-thread"])
+    assert.is_true(remaining_thread_ids["surviving-thread"])
     assert.is_nil(review.threads["deleted-thread"])
     assert.is_not_nil(review.threads["surviving-thread"])
     pcall(vim.api.nvim_buf_delete, original_buf, { force = true })
@@ -2786,6 +2931,46 @@ describe("adding a top-level comment", function()
     )
     assert.is_nil(review.threads["thread-b"])
     assert.is_not_nil(review.threads["thread-a"])
+  end)
+
+  it("keeps a created review thread through overlapping snapshots in either completion order", function()
+    local Review = require("octo.reviews").Review
+    local function make_thread(id, revision)
+      return {
+        id = id,
+        subjectType = "LINE",
+        line = 10,
+        startLine = 10,
+        originalLine = 10,
+        originalStartLine = 10,
+        diffSide = "RIGHT",
+        startDiffSide = "RIGHT",
+        isOutdated = false,
+        revision = revision,
+      }
+    end
+    local function assert_completion_order(update_first)
+      local review = Review:new { pull_request = {} }
+      review:update_threads { make_thread("thread-b", 0) }
+      local create_sequence = review:next_thread_snapshot_sequence()
+      local update_sequence = review:next_thread_snapshot_sequence()
+      local create_snapshot = { make_thread("thread-a", 0), make_thread("thread-b", 0) }
+      local update_snapshot = { make_thread("thread-b", 1) }
+
+      if update_first then
+        review:update_threads(update_snapshot, update_sequence)
+        review:update_threads(create_snapshot, create_sequence)
+      else
+        review:update_threads(create_snapshot, create_sequence)
+        review:update_threads(update_snapshot, update_sequence)
+      end
+
+      assert.is_not_nil(review.threads["thread-a"])
+      assert.are.equal(1, review.threads["thread-b"].revision)
+    end
+
+    assert_completion_order(true)
+    assert_completion_order(false)
   end)
 
   it("does not apply a delayed PR reply delete to the newly selected review", function()

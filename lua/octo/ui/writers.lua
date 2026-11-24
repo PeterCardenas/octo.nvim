@@ -3934,6 +3934,7 @@ function M.write_threads(bufnr, threads)
   -- print each of the threads
   for _, thread in ipairs(threads) do
     local thread_start, thread_end ---@type integer, integer
+    local thread_section_start_row ---@type integer?
     for _, comment in ipairs(thread.comments.nodes) do
       ---@class octo.AugmentedReviewThreadComment : octo.ReviewThreadCommentFragment
       ---@field diffSide string
@@ -3953,7 +3954,8 @@ function M.write_threads(bufnr, threads)
         comment.start_line = start_line
         comment.end_line = end_line
 
-        -- write thread header
+        -- Anchor the section at its virtual-text header so deletion removes the whole rendered thread.
+        thread_section_start_row = vim.api.nvim_buf_line_count(bufnr)
         M.write_review_thread_header(bufnr, {
           path = thread.path,
           start_line = start_line,
@@ -3987,10 +3989,11 @@ function M.write_threads(bufnr, threads)
     folds.create(bufnr, thread_start - 1, thread_end - 1, not thread.isCollapsed)
 
     -- mark the thread region
-    local thread_mark_id = vim.api.nvim_buf_set_extmark(bufnr, constants.OCTO_THREAD_NS, thread_start - 1, 0, {
-      end_line = thread_end,
-      end_col = 0,
-    })
+    local thread_mark_id =
+      vim.api.nvim_buf_set_extmark(bufnr, constants.OCTO_THREAD_NS, thread_section_start_row or thread_start - 1, 0, {
+        end_line = thread_end,
+        end_col = 0,
+      })
     local buffer = octo_buffers[bufnr]
     -- store thread info in the octo buffer for later reference
     buffer.threadsMetadata[tostring(thread_mark_id)] = ThreadMetadata:new {

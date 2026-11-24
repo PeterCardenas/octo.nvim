@@ -19,6 +19,8 @@ local ReviewThread = require("octo.reviews.thread").ReviewThread
 ---@field files FileEntry[]
 ---@field thread_snapshot_sequence integer
 ---@field applied_thread_snapshot_sequence integer
+---@field thread_sequences table<string, integer>
+---@field deleted_thread_sequences table<string, integer>
 ---@field layout Layout
 ---@field pull_request PullRequest
 local Review = {}
@@ -44,6 +46,8 @@ function Review:new(pull_request)
     files = {},
     thread_snapshot_sequence = 0,
     applied_thread_snapshot_sequence = 0,
+    thread_sequences = {},
+    deleted_thread_sequences = {},
   }
   setmetatable(this, self)
   return this
@@ -529,6 +533,8 @@ function Review:discard(opts)
                   success = function()
                     self.id = default_id
                     self.threads = {}
+                    self.thread_sequences = {}
+                    self.deleted_thread_sequences = {}
                     self.files = {}
                     utils.info "Pending review discarded"
                     require("octo.reviews").close_review(self)
@@ -551,33 +557,50 @@ end
 
 ---@param threads octo.ReviewThread[]
 ---@param sequence? integer
-function Review:update_threads(threads, sequence)
+---@param deleted_thread_ids? string[]
+function Review:update_threads(threads, sequence, deleted_thread_ids)
   sequence = sequence or self:next_thread_snapshot_sequence()
-  if sequence < (self.applied_thread_snapshot_sequence or 0) then
-    return
-  end
-  self.applied_thread_snapshot_sequence = sequence
-  self.threads = {}
+  self.threads = self.threads or {}
+  self.thread_sequences = self.thread_sequences or {}
+  self.deleted_thread_sequences = self.deleted_thread_sequences or {}
+  self.applied_thread_snapshot_sequence = math.max(self.applied_thread_snapshot_sequence or 0, sequence)
+  -- A response can omit an in-flight create, so only explicit deletions remove an absent thread.
   for _, thread in ipairs(threads) do
-    if thread.subjectType == "FILE" then
-      -- File-level threads have no meaningful line numbers
-      thread.line = 0
-      thread.startLine = 0
-      thread.originalLine = 0
-      thread.originalStartLine = 0
-      thread.startDiffSide = thread.diffSide
-    else
-      if thread.line == vim.NIL then
-        thread.line = thread.originalLine
-      end
-      if thread.startLine == vim.NIL then
-        thread.startLine = thread.line
+    local thread_id = tostring(thread.id)
+    local previous_sequence = self.thread_sequences[thread_id] or 0
+    local deleted_sequence = self.deleted_thread_sequences[thread_id] or 0
+    if sequence >= previous_sequence and sequence > deleted_sequence then
+      if thread.subjectType == "FILE" then
+        -- File-level threads have no meaningful line numbers
+        thread.line = 0
+        thread.startLine = 0
+        thread.originalLine = 0
+        thread.originalStartLine = 0
         thread.startDiffSide = thread.diffSide
-        thread.originalStartLine = thread.originalLine
+      else
+        if thread.line == vim.NIL then
+          thread.line = thread.originalLine
+        end
+        if thread.startLine == vim.NIL then
+          thread.startLine = thread.line
+          thread.startDiffSide = thread.diffSide
+          thread.originalStartLine = thread.originalLine
+        end
+      end
+      self.thread_sequences[thread_id] = sequence
+      if thread.isOutdated then
+        self.threads[thread_id] = nil
+      else
+        self.threads[thread_id] = thread
       end
     end
-    if not thread.isOutdated then
-      self.threads[thread.id] = thread
+  end
+  for _, thread_id in ipairs(deleted_thread_ids or {}) do
+    local previous_sequence = self.thread_sequences[thread_id] or 0
+    if sequence >= previous_sequence and sequence >= (self.deleted_thread_sequences[thread_id] or 0) then
+      self.thread_sequences[thread_id] = sequence
+      self.deleted_thread_sequences[thread_id] = sequence
+      self.threads[thread_id] = nil
     end
   end
   local layout = self.layout
