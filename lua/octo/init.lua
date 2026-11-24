@@ -252,6 +252,7 @@ function M.load_buffer(opts)
       local current_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
       if #current_lines == 1 and current_lines[1] == "" then
         local label = kind == "pull" and "pull request" or kind
+        vim.bo[bufnr].modifiable = true
         vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, {
           string.format("Loading %s #%s from %s…", label, id, repo),
         })
@@ -984,6 +985,7 @@ function M.load_buffer(opts)
         return
       end
       local label = kind == "pull" and "pull request" or kind
+      vim.bo[bufnr].modifiable = true
       vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, {
         string.format("Loading %s #%s from %s…", label, id, repo),
       })

@@ -2153,8 +2153,13 @@ describe("Octo module:", function()
   it("shows a non-editable loading skeleton for an empty issue buffer", function()
     local bufnr = create_named_buffer "octo://owner/repo/issue/17"
     local requests = install_async_load_stubs()
+    vim.bo[bufnr].modifiable = false
 
-    octo.load_buffer { bufnr = bufnr }
+    octo.load_buffer {
+      bufnr = bufnr,
+      auth_context_resolved = true,
+      auth_context = { hostname = "github.com", token = "fake", fingerprint = "test", env = {} },
+    }
     requests[1].opts.on_skeleton()
 
     assert.are.same({ "Loading issue #17 from owner/repo…" }, vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
