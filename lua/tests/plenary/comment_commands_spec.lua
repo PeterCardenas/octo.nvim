@@ -1030,6 +1030,114 @@ describe("adding a top-level comment", function()
     )
   end)
 
+  it("places a reply below live reaction rows after the reacted parent moves", function()
+    local parent = make_discussion_comment("parent-id", "reacted parent")
+    parent.reactionGroups = {
+      { content = "THUMBS_UP", viewerHasReacted = false, users = { totalCount = 0 } },
+    }
+    local OctoBuffer = require("octo.model.octo-buffer").OctoBuffer
+    buffer = OctoBuffer:new {
+      bufnr = bufnr,
+      number = 8,
+      repo = "owner/repo",
+      kind = "discussion",
+      node = make_discussion { parent },
+    }
+    _G.octo_buffers[bufnr] = buffer
+    buffer:render_discussion()
+    local parent_metadata = buffer.commentsMetadata[1]
+    local requests = {}
+    require("octo.gh").api.graphql = function(request)
+      requests[#requests + 1] = request
+    end
+    local parent_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, parent_metadata.extmark, { details = true })
+    )
+    vim.api.nvim_win_set_cursor(0, { parent_start + 1, 0 })
+    require("octo.commands").reaction_action "THUMBS_UP"
+    requests[1].opts.cb(
+      vim.json.encode {
+        data = {
+          addReaction = {
+            subject = {
+              reactionGroups = { { content = "THUMBS_UP", viewerHasReacted = true, users = { totalCount = 1 } } },
+            },
+          },
+        },
+      },
+      nil
+    )
+    local reaction_marks = vim.api.nvim_buf_get_extmarks(bufnr, constants.OCTO_REACTIONS_VT_NS, 0, -1, {})
+    assert.are.equal(1, #reaction_marks)
+    local cached_reaction_row = reaction_marks[1][2] + 1
+
+    local body_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(
+        bufnr,
+        constants.OCTO_COMMENT_NS,
+        buffer.bodyMetadata.extmark,
+        { details = true }
+      )
+    )
+    vim.api.nvim_win_set_cursor(0, { body_start + 1, 0 })
+    require("octo.commands").add_pr_issue_or_review_thread_comment "top-level draft"
+
+    local parent_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, parent_metadata.extmark, { details = true })
+    )
+    vim.api.nvim_win_set_cursor(0, { parent_start + 1, 0 })
+    vim.fn.confirm = function()
+      return 1
+    end
+    require("octo.commands").add_pr_issue_or_review_thread_comment()
+    local reply = buffer.commentsMetadata[#buffer.commentsMetadata]
+    local reply_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, reply.extmark, { details = true })
+    )
+    vim.api.nvim_buf_set_lines(bufnr, reply_start, reply_start + 1, false, { "surviving moved-parent reply" })
+
+    local live_parent_mark =
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, parent_metadata.extmark, { details = true })
+    local live_reaction_marks = vim.api.nvim_buf_get_extmarks(bufnr, constants.OCTO_REACTIONS_VT_NS, 0, -1, {})
+    assert.are.equal(1, #live_reaction_marks)
+    local live_reaction_row = live_reaction_marks[1][2] + 1
+    assert.is_true(live_reaction_row > cached_reaction_row)
+    local reply_header_mark =
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_VT_NS, reply.vtExtmark, { details = true })
+    assert.is_true(reply_header_mark[1] + 1 > live_reaction_row + 1)
+    local live_reply_mark =
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, reply.extmark, { details = true })
+    assert.is_true(live_reply_mark[1] + 1 > live_reaction_row + 1)
+
+    local current_parent_start = utils.get_extmark_region(bufnr, live_parent_mark)
+    vim.api.nvim_win_set_cursor(0, { current_parent_start + 1, 0 })
+    require("octo.commands").reaction_action "THUMBS_UP"
+    requests[#requests].opts.cb(
+      vim.json.encode {
+        data = {
+          removeReaction = {
+            subject = {
+              reactionGroups = { { content = "THUMBS_UP", viewerHasReacted = false, users = { totalCount = 0 } } },
+            },
+          },
+        },
+      },
+      nil
+    )
+    buffer:update_metadata()
+    reply_header_mark =
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_VT_NS, reply.vtExtmark, { details = true })
+    assert.is_true(reply_header_mark[1] ~= nil)
+    assert.are.equal("surviving moved-parent reply", reply.body)
+    assert.is_truthy(
+      table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n"):find("surviving moved-parent reply", 1, true)
+    )
+  end)
+
   it("keeps a Q&A discussion timeline anchor after its first body reaction", function()
     local OctoBuffer = require("octo.model.octo-buffer").OctoBuffer
     buffer = OctoBuffer:new {
@@ -1083,7 +1191,7 @@ describe("adding a top-level comment", function()
     assert.are.equal(anchor_before + 2, buffer:get_timeline_start_line())
   end)
 
-  it("coalesces writes while one new comment create is in flight", function()
+  it("queues an explicit write made while a new comment create is in flight", function()
     local gh = require "octo.gh"
     local requests = {}
     gh.api.graphql = function(request)
@@ -1120,10 +1228,109 @@ describe("adding a top-level comment", function()
     assert.are.equal("first body", draft.savedBody)
     assert.are.equal("edited while creating", draft.body)
     assert.is_true(draft.dirty)
-    buffer:save()
     assert.are.equal(2, #requests)
     assert.is_true(requests[2].f.query:find("created-once", 1, true) ~= nil)
     assert.is_true(requests[2].f.query:find("edited while creating", 1, true) ~= nil)
+    requests[2].opts.cb(
+      vim.json.encode {
+        data = { updateIssueComment = { issueComment = { id = "created-once", body = "edited while creating" } } },
+      },
+      nil
+    )
+    buffer:update_metadata()
+    assert.are.equal("edited while creating", draft.savedBody)
+    assert.is_false(draft.dirty)
+    assert.is_false(vim.bo[bufnr].modified)
+  end)
+
+  it("keeps a blank untouched draft out of an unrelated comment save", function()
+    local gh = require "octo.gh"
+    local requests = {}
+    gh.api.graphql = function(request)
+      requests[#requests + 1] = request
+    end
+    require("octo.commands").add_pr_issue_or_review_thread_comment()
+    local blank_draft = buffer.commentsMetadata[#buffer.commentsMetadata]
+    local saved_comment = buffer:get_reaction_metadata "new-id"
+    local saved_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, saved_comment.extmark, { details = true })
+    )
+    vim.api.nvim_buf_set_lines(bufnr, saved_start, saved_start + 1, false, { "edited saved comment" })
+
+    buffer:save()
+
+    assert.are.equal(1, #requests)
+    assert.is_nil(blank_draft.creating)
+    assert.is_true(requests[1].f.query:find("updateIssueComment", 1, true) ~= nil)
+    assert.is_nil(requests[1].f.query:find("addComment", 1, true))
+  end)
+
+  it("rejects a create response without an ID and body without losing draft identity", function()
+    local gh = require "octo.gh"
+    local requests = {}
+    gh.api.graphql = function(request)
+      requests[#requests + 1] = request
+    end
+    local errors = {}
+    utils.error = function(message)
+      errors[#errors + 1] = message
+    end
+    require("octo.commands").add_pr_issue_or_review_thread_comment()
+    local draft = buffer.commentsMetadata[#buffer.commentsMetadata]
+    local draft_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, draft.extmark, { details = true })
+    )
+    vim.api.nvim_buf_set_lines(bufnr, draft_start, draft_start + 1, false, { "retryable draft" })
+    local original_saved_body = draft.savedBody
+    buffer:save()
+    requests[1].opts.cb(vim.json.encode { data = { addComment = { commentEdge = { node = {} } } } }, nil)
+
+    assert.are.equal(-1, draft.id)
+    assert.are.equal(original_saved_body, draft.savedBody)
+    assert.is_nil(draft.creating)
+    assert.is_true(draft.dirty)
+    assert.is_true(vim.bo[bufnr].modified)
+    assert.are.equal(1, #errors)
+    buffer:save()
+    assert.are.equal(2, #requests)
+    assert.is_true(requests[2].f.query:find("addComment", 1, true) ~= nil)
+  end)
+
+  it("keeps an unsaved body modified after queued updates settle", function()
+    local gh = require "octo.gh"
+    local requests = {}
+    gh.api.graphql = function(request)
+      requests[#requests + 1] = request
+    end
+    local comment = buffer:get_reaction_metadata "new-id"
+    local body_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, comment.extmark, { details = true })
+    )
+
+    vim.api.nvim_buf_set_lines(bufnr, body_start, body_start + 1, false, { "A" })
+    buffer:save()
+    vim.api.nvim_buf_set_lines(bufnr, body_start, body_start + 1, false, { "B" })
+    buffer:save()
+    vim.api.nvim_buf_set_lines(bufnr, body_start, body_start + 1, false, { "A" })
+
+    requests[1].opts.cb(
+      vim.json.encode { data = { updateIssueComment = { issueComment = { id = "new-id", body = "A" } } } },
+      nil
+    )
+    assert.are.equal(2, #requests)
+    requests[2].opts.cb(
+      vim.json.encode { data = { updateIssueComment = { issueComment = { id = "new-id", body = "B" } } } },
+      nil
+    )
+
+    buffer:update_metadata()
+    assert.are.equal("A", comment.body)
+    assert.are.equal("B", comment.savedBody)
+    assert.is_true(comment.dirty)
+    assert.is_true(vim.bo[bufnr].modified)
   end)
 
   it("serializes updates to an existing comment and sends the latest body", function()
@@ -1936,6 +2143,68 @@ describe("adding a top-level comment", function()
     assert.is_truthy(
       table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n"):find("surviving reply", 1, true)
     )
+  end)
+
+  it("does not apply a delayed PR reply delete to the newly selected review", function()
+    local reply = buffer.commentsMetadata[2]
+    reply.kind = "PullRequestReviewComment"
+    reply.state = "SUBMITTED"
+    reply.databaseId = 99
+    reply.replyTo = "root-id"
+    reply.reviewId = "review-a"
+    local reply_mark =
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, reply.extmark, { details = true })
+    local thread_mark = vim.api.nvim_buf_set_extmark(bufnr, constants.OCTO_THREAD_NS, reply_mark[1], 0, {
+      end_row = reply_mark[3].end_row,
+      end_col = 0,
+    })
+    buffer.threadsMetadata = { [tostring(thread_mark)] = { threadId = "thread-a", replyTo = "root-id" } }
+
+    local review_a = { id = "review-a", create_calls = 0, update_calls = 0 }
+    function review_a:create()
+      self.create_calls = self.create_calls + 1
+    end
+    function review_a:update_threads()
+      self.update_calls = self.update_calls + 1
+    end
+    local review_b = { id = "review-b", create_calls = 0, update_calls = 0 }
+    function review_b:create()
+      self.create_calls = self.create_calls + 1
+    end
+    function review_b:update_threads()
+      self.update_calls = self.update_calls + 1
+    end
+    local active_review = review_a
+    require("octo.reviews").get_current_review = function()
+      return active_review
+    end
+
+    local request
+    require("octo.gh").api.graphql = function(value)
+      request = value
+    end
+    vim.fn.confirm = function()
+      return 1
+    end
+    vim.api.nvim_win_set_cursor(0, { reply_mark[1] + 2, 0 })
+    require("octo.commands").delete_comment()
+    assert.is_not_nil(request)
+
+    active_review = review_b
+    request.opts.cb(
+      vim.json.encode {
+        data = {
+          deletePullRequestReviewComment = { pullRequestReview = { pullRequest = { reviewThreads = { nodes = {} } } } },
+        },
+      },
+      nil
+    )
+
+    assert.are.equal(0, review_a.create_calls)
+    assert.are.equal(0, review_a.update_calls)
+    assert.are.equal(0, review_b.create_calls)
+    assert.are.equal(0, review_b.update_calls)
+    assert.is_nil(buffer:get_reaction_metadata(reply.id))
   end)
 
   it("reports successful submitted reply deletion without requiring an active review", function()

@@ -49,6 +49,22 @@ local function merge_tables(t1, t2)
   return result
 end
 
+---@param bufnr integer
+---@param comment_metadata CommentMetadata?
+---@return integer?
+local function get_live_reaction_line(bufnr, comment_metadata)
+  if not comment_metadata or not comment_metadata.extmark then
+    return
+  end
+  local mark =
+    vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, comment_metadata.extmark, { details = true })
+  if not mark[1] or not mark[3] then
+    return
+  end
+  local _, end_line = utils.get_extmark_region(bufnr, mark)
+  return end_line and end_line + 3 or nil
+end
+
 ---@param subscribable_id string
 ---@param current_subscription octo.SubscriptionState
 ---@param display_name string
@@ -1428,8 +1444,10 @@ function M.add_pr_issue_or_review_thread_comment(body)
       comment.replyTo = not utils.is_blank(comment_under_cursor.replyTo) and comment_under_cursor.replyTo.id
         or comment_under_cursor.id
       local insert_index = comment_under_cursor.bufferEndLine
-      if comment_under_cursor.reactionLine then
-        insert_index = math.max(insert_index, comment_under_cursor.reactionLine + 1)
+      local reaction_line = comment_under_cursor.reactionLine
+        and get_live_reaction_line(buffer.bufnr, comment_under_cursor)
+      if reaction_line then
+        insert_index = math.max(insert_index, reaction_line + 1)
       end
       writers.insert_comment(buffer.bufnr, comment, comment_kind, insert_index + 1)
       vim.fn.execute(":" .. insert_index + 3)
@@ -1439,8 +1457,12 @@ function M.add_pr_issue_or_review_thread_comment(body)
     end
   elseif comment_kind == "PullRequestReviewComment" or comment_kind == "PullRequestComment" then
     local insert_index = _thread.bufferEndLine
-    if _thread.reactionLine then
-      insert_index = math.max(insert_index, _thread.reactionLine + 1)
+    local comment_under_cursor = buffer:get_comment_at_cursor()
+    local reaction_line = comment_under_cursor
+      and comment_under_cursor.reactionLine
+      and get_live_reaction_line(buffer.bufnr, comment_under_cursor)
+    if reaction_line then
+      insert_index = math.max(insert_index, reaction_line + 1)
     end
     writers.insert_comment(buffer.bufnr, comment, comment_kind, insert_index + 1)
     vim.fn.execute(":" .. insert_index + 3)
@@ -1563,6 +1585,7 @@ function M.delete_comment()
 
   local target_id = comment.id
   local target_extmark = comment.extmark
+  local originating_review = comment.kind == "PullRequestReviewComment" and reviews.get_current_review() or nil
   local function remove_comment_from_buffer()
     local current_buffer = _G.octo_buffers and _G.octo_buffers[buffer.bufnr]
     if current_buffer then
@@ -1613,7 +1636,7 @@ function M.delete_comment()
   end
 
   local function close_review_thread_buffer()
-    local review = reviews.get_current_review()
+    local review = originating_review
     if not review or not review.layout then
       return false
     end
@@ -1682,45 +1705,47 @@ function M.delete_comment()
             return
           end
 
-          if comment.kind == "PullRequestReviewComment" then
-            local review = reviews.get_current_review()
-            if review then
-              local threads = resp.data.deletePullRequestReviewComment.pullRequestReview.pullRequest.reviewThreads.nodes
+          if
+            comment.kind == "PullRequestReviewComment"
+            and comment.state == "PENDING"
+            and originating_review
+            and tostring(comment.reviewId) == tostring(originating_review.id)
+          then
+            local review = originating_review
+            local threads = resp.data.deletePullRequestReviewComment.pullRequestReview.pullRequest.reviewThreads.nodes
 
-              -- check if there is still at least a PENDING comment
-              local review_was_deleted = true
-              for _, thread in ipairs(threads) do
-                for _, c in ipairs(thread.comments.nodes) do
-                  if c.state == "PENDING" then
-                    review_was_deleted = false
-                    break
-                  end
-                end
-              end
-              if review_was_deleted then
-                -- we deleted the last pending comment and therefore GitHub closed the review, create a new one
-                review:create(function(resp)
-                  review.id = resp.data.addPullRequestReview.pullRequestReview.id
-                  local updated_threads =
-                    resp.data.addPullRequestReview.pullRequestReview.pullRequest.reviewThreads.nodes
-                  review:update_threads(updated_threads)
-                end)
-              else
-                review:update_threads(threads)
-              end
-
-              -- check if we removed the last comment of a thread
-              local thread_was_deleted = true
-              for _, thread in ipairs(threads) do
-                if threadId == thread.id then
-                  thread_was_deleted = false
+            -- check if there is still at least a PENDING comment
+            local review_was_deleted = true
+            for _, thread in ipairs(threads) do
+              for _, c in ipairs(thread.comments.nodes) do
+                if c.state == "PENDING" then
+                  review_was_deleted = false
                   break
                 end
               end
-              if thread_was_deleted then
-                close_review_thread_buffer()
-                return
+            end
+            if review_was_deleted then
+              -- we deleted the last pending comment and therefore GitHub closed the review, create a new one
+              review:create(function(resp)
+                review.id = resp.data.addPullRequestReview.pullRequestReview.id
+                local updated_threads = resp.data.addPullRequestReview.pullRequestReview.pullRequest.reviewThreads.nodes
+                review:update_threads(updated_threads)
+              end)
+            else
+              review:update_threads(threads)
+            end
+
+            -- check if we removed the last comment of a thread
+            local thread_was_deleted = true
+            for _, thread in ipairs(threads) do
+              if threadId == thread.id then
+                thread_was_deleted = false
+                break
               end
+            end
+            if thread_was_deleted then
+              close_review_thread_buffer()
+              return
             end
           end
 
@@ -2539,18 +2564,6 @@ function M.show_pr_diff()
   edit_pull_request_diff(number, buffer.repo, get_hostname_from_buffer(buffer.bufnr))
 end
 
-local function get_reaction_line(bufnr, extmark)
-  if not extmark then
-    return
-  end
-  local mark = vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, extmark, { details = true })
-  if not mark[1] then
-    return
-  end
-  local _, end_line = utils.get_extmark_region(bufnr, mark)
-  return end_line and end_line + 3 or nil
-end
-
 local function get_reaction_info(buffer)
   local comment = buffer:get_comment_at_cursor()
   if comment then
@@ -2650,7 +2663,7 @@ function M.reaction_action(reaction)
             return
           end
           local has_reaction_line = metadata.reactionLine ~= nil
-          local reaction_line = get_reaction_line(bufnr, metadata.extmark)
+          local reaction_line = get_live_reaction_line(bufnr, metadata)
           if not reaction_line then
             return
           end

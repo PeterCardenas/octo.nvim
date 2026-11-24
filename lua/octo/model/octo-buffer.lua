@@ -74,6 +74,24 @@ local function is_live_comment_metadata(self, metadata)
   return #mark == 3
 end
 
+---@param id unknown
+---@param body unknown
+local function validate_created_comment(id, body)
+  if type(id) ~= "string" or id == "" or type(body) ~= "string" then
+    error "GitHub returned no created comment ID or body"
+  end
+end
+
+---@param self OctoBuffer
+---@param metadata CommentMetadata
+local function apply_queued_create_body(self, metadata)
+  local queued_body = metadata.queuedBody
+  metadata.queuedBody = nil
+  if queued_body and queued_body ~= metadata.savedBody then
+    self:do_update_comment(metadata, queued_body)
+  end
+end
+
 ---@param message string
 ---@return string
 local function comment_mutation_error(message)
@@ -741,7 +759,9 @@ function OctoBuffer:save()
   -- comments
   for _, comment_metadata in ipairs(self.commentsMetadata) do
     if comment_metadata.id == -1 then
-      if not comment_metadata.creating then
+      if comment_metadata.creating then
+        comment_metadata.queuedBody = comment_metadata.body
+      elseif not utils.is_blank(comment_metadata.body) then
         -- Keep one create in flight for each draft until its response binds the remote ID.
         comment_metadata.creating = true
         if comment_metadata.kind == "IssueComment" then
@@ -874,6 +894,7 @@ function OctoBuffer:do_add_discussion_comment(comment_metadata)
     }
   end, function(output)
     local resp = vim.json.decode(output)
+    validate_created_comment(resp.id, resp.body)
     comment_metadata.creating = nil
     if not has_comment_metadata(self, comment_metadata) then
       return
@@ -888,6 +909,7 @@ function OctoBuffer:do_add_discussion_comment(comment_metadata)
       self:update_metadata()
       self:refresh_signs_after_save()
     end
+    apply_queued_create_body(self, comment_metadata)
   end)
 end
 
@@ -906,7 +928,11 @@ function OctoBuffer:do_add_issue_comment(comment_metadata)
   end, function(output)
     ---@type octo.mutations.AddIssueComment
     local resp = vim.json.decode(output)
-    local node = resp.data.addComment.commentEdge.node
+    local node = vim.tbl_get(resp, "data", "addComment", "commentEdge", "node")
+    if type(node) ~= "table" then
+      error "GitHub returned no created issue comment"
+    end
+    validate_created_comment(node.id, node.body)
     comment_metadata.creating = nil
     if not has_comment_metadata(self, comment_metadata) then
       return
@@ -918,6 +944,7 @@ function OctoBuffer:do_add_issue_comment(comment_metadata)
       self:update_metadata()
       self:refresh_signs_after_save()
     end
+    apply_queued_create_body(self, comment_metadata)
   end)
 end
 
@@ -939,13 +966,18 @@ function OctoBuffer:do_add_thread_comment(comment_metadata)
   end, function(output)
     ---@type octo.mutations.AddPullRequestReviewComment
     local resp = vim.json.decode(output)
-    local resp_comment = resp.data.addPullRequestReviewComment.comment
+    local resp_comment = vim.tbl_get(resp, "data", "addPullRequestReviewComment", "comment")
+    if type(resp_comment) ~= "table" then
+      error "GitHub returned no created review comment"
+    end
+    validate_created_comment(resp_comment.id, resp_comment.body)
     comment_metadata.creating = nil
     if not has_comment_metadata(self, comment_metadata) then
       return
     end
     comment_metadata.id = resp_comment.id
     comment_metadata.savedBody = resp_comment.body
+    apply_queued_create_body(self, comment_metadata)
 
     local threads = resp_comment.pullRequest.reviewThreads.nodes
     if not is_live_comment_metadata(self, comment_metadata) then
@@ -1041,11 +1073,16 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
       }
     end, function(output)
       ---@type octo.mutations.AddPullRequestReviewThread
-      local resp = vim.json.decode(output).data.addPullRequestReviewThread
-      comment_metadata.creating = nil
+      local resp = vim.tbl_get(vim.json.decode(output), "data", "addPullRequestReviewThread")
       if utils.is_blank(resp) then
         error "GitHub returned no review thread"
       end
+      local new_comment = vim.tbl_get(resp, "thread", "comments", "nodes", 1)
+      if type(new_comment) ~= "table" then
+        error "GitHub returned no review comment"
+      end
+      validate_created_comment(new_comment.id, new_comment.body)
+      comment_metadata.creating = nil
 
       -- Register new thread id
       local new_thread
@@ -1056,10 +1093,6 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
         end
       end
 
-      local new_comment = resp.thread.comments.nodes[1]
-      if not new_comment then
-        error "GitHub returned no review comment"
-      end
       if new_thread then
         new_thread.threadId = resp.thread.id
         new_thread.replyTo = new_comment.id
@@ -1075,6 +1108,7 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
           end
           self:refresh_signs_after_save()
         end
+        apply_queued_create_body(self, comment_metadata)
       end
     end)
   elseif review_level == "COMMIT" then
@@ -1211,18 +1245,20 @@ function OctoBuffer:do_add_pull_request_comment(comment_metadata)
     }
   end, function(output)
     local resp = vim.json.decode(output)
-    if utils.is_blank(resp) or not resp.id or not resp.body then
+    if type(resp) ~= "table" then
       error "GitHub returned no review comment"
     end
+    validate_created_comment(resp.node_id, resp.body)
     comment_metadata.creating = nil
     if not has_comment_metadata(self, comment_metadata) then
       return
     end
-    comment_metadata.id = resp.node_id or resp.id
+    comment_metadata.id = resp.node_id
     comment_metadata.databaseId = resp.id
     comment_metadata.savedBody = resp.body
     comment_metadata.kind = "PullRequestReviewComment"
     comment_metadata.state = "SUBMITTED"
+    apply_queued_create_body(self, comment_metadata)
     comment_metadata.replyTo = {
       id = comment_metadata.replyTo,
       url = string.format(
@@ -1372,15 +1408,14 @@ end
 ---Refresh signs after an async save callback completes.
 function OctoBuffer:refresh_signs_after_save()
   self:render_signs()
-  if not self:has_local_changes() then
-    vim.bo[self.bufnr].modified = false
-  end
+  local has_local_changes = self:has_local_changes()
+  vim.bo[self.bufnr].modified = has_local_changes
 
   if config.values.ui.use_statuscolumn then
     require("octo.ui.statuscolumn").redraw(self.bufnr)
   end
 
-  if self.reload_after_save and not self:has_local_changes() then
+  if self.reload_after_save and not has_local_changes then
     self.reload_after_save = false
     vim.schedule(function()
       if vim.api.nvim_buf_is_valid(self.bufnr) and octo_buffers[self.bufnr] == self then
