@@ -15,6 +15,7 @@ local vim = vim
 
 local M = {}
 local loading_timeline_ns = vim.api.nvim_create_namespace "octo_timeline_loading"
+local timeline_start_ns = vim.api.nvim_create_namespace "octo_timeline_start"
 
 ---@alias octo.NodeKind "issue" | "pull" | "pull_diff" | "discussion" | "repo" | "release"
 
@@ -34,11 +35,24 @@ local loading_timeline_ns = vim.api.nvim_create_namespace "octo_timeline_loading
 ---@field threadsMetadata ThreadMetadata[]
 ---@field private node octo.PullRequest|octo.Issue|octo.Release|octo.Discussion|octo.Repository|table
 ---@field private complete_waiters? octo.BufferCompletionWaiter[]
+---@field reload_after_save? boolean
 ---@field taggable_users? string[] list of taggable users for the buffer. Trigger with @
 ---@field owner? string
 ---@field name? string
 local OctoBuffer = {}
 OctoBuffer.__index = OctoBuffer
+
+---@param self OctoBuffer
+---@param target CommentMetadata
+---@return boolean
+local function has_comment_metadata(self, target)
+  for _, comment in ipairs(self.commentsMetadata) do
+    if comment == target then
+      return true
+    end
+  end
+  return false
+end
 
 ---OctoBuffer constructor.
 ---@param opts {
@@ -113,6 +127,16 @@ M.OctoBuffer = OctoBuffer
 function OctoBuffer:clear_timeline_loading_indicator()
   self.node._timelineIncomplete = nil
   vim.api.nvim_buf_clear_namespace(self.bufnr, loading_timeline_ns, 0, -1)
+end
+
+---Get the live 1-based line where the timeline begins.
+---@return integer?
+function OctoBuffer:get_timeline_start_line()
+  local mark = vim.api.nvim_buf_get_extmarks(self.bufnr, timeline_start_ns, 0, -1, {})[1]
+  if not mark then
+    return nil
+  end
+  return mark[2] + 1
 end
 
 local function drain_completion_waiters(self, failure_message)
@@ -199,6 +223,7 @@ function OctoBuffer:clear()
   vim.api.nvim_buf_clear_namespace(self.bufnr, constants.OCTO_TITLE_NS, 0, -1)
   vim.api.nvim_buf_clear_namespace(self.bufnr, constants.OCTO_EVENT_VT_NS, 0, -1)
   vim.api.nvim_buf_clear_namespace(self.bufnr, loading_timeline_ns, 0, -1)
+  vim.api.nvim_buf_clear_namespace(self.bufnr, timeline_start_ns, 0, -1)
 end
 
 ---Writes a repo to the buffer
@@ -250,6 +275,14 @@ function OctoBuffer:render_discussion()
     writers.write_discussion_answer(self.bufnr, obj, line)
     writers.write_block(self.bufnr, { "" })
   end
+
+  vim.api.nvim_buf_set_extmark(
+    self.bufnr,
+    timeline_start_ns,
+    vim.api.nvim_buf_line_count(self.bufnr),
+    0,
+    { right_gravity = false }
+  )
 
   local comments = {} ---@type octo.DiscussionComment[]
   for _, comment in ipairs(obj.comments.nodes or {}) do
@@ -318,6 +351,14 @@ function OctoBuffer:render_issue()
   end
   self.bodyMetadata.reactionGroups = obj.reactionGroups
   self.bodyMetadata.reactionLine = reaction_line
+
+  vim.api.nvim_buf_set_extmark(
+    self.bufnr,
+    timeline_start_ns,
+    vim.api.nvim_buf_line_count(self.bufnr),
+    0,
+    { right_gravity = false }
+  )
 
   -- write timeline items
   writers.write_timeline_items(self.bufnr, obj)
@@ -498,7 +539,18 @@ function OctoBuffer:save()
     return
   end
 
-  local bufnr = vim.api.nvim_get_current_buf()
+  if self.node and self.node._loadState == "shell" then
+    self:when_complete(function()
+      if vim.api.nvim_buf_is_valid(self.bufnr) and octo_buffers[self.bufnr] == self then
+        self:save()
+      end
+    end, function(message)
+      utils.error(message)
+    end)
+    return
+  end
+
+  local bufnr = self.bufnr
 
   -- collect comment metadata
   self:update_metadata()
@@ -541,8 +593,14 @@ function OctoBuffer:save()
     end
   end
 
-  -- reset modified option
-  vim.bo[bufnr].modified = false
+  -- Keep failed asynchronous saves visibly dirty; success callbacks clear this
+  -- only after the rendered metadata matches the server response.
+  if not self:has_local_changes() then
+    vim.bo[bufnr].modified = false
+    if self.reload_after_save then
+      self:refresh_signs_after_save()
+    end
+  end
 end
 
 ---Sync issue/PR/discussion title and body with GitHub
@@ -635,19 +693,16 @@ function OctoBuffer:do_add_discussion_comment(comment_metadata)
         success = function(output)
           local resp = vim.json.decode(output)
 
-          if utils.trim(comment_metadata.body) ~= utils.trim(resp.body) then
+          if
+            utils.trim(comment_metadata.body) ~= utils.trim(resp.body)
+            or not has_comment_metadata(self, comment_metadata)
+          then
             return
           end
 
-          for i, comment in ipairs(self.commentsMetadata) do
-            if comment.id == -1 then
-              self.commentsMetadata[i].id = resp.id
-              self.commentsMetadata[i].savedBody = resp.body
-              self.commentsMetadata[i].dirty = false
-              break
-            end
-          end
-
+          comment_metadata.id = resp.id
+          comment_metadata.savedBody = resp.body
+          comment_metadata.dirty = false
           self:refresh_signs_after_save()
         end,
       },
@@ -671,16 +726,13 @@ function OctoBuffer:do_add_issue_comment(comment_metadata)
           local resp = vim.json.decode(output)
           local respBody = resp.data.addComment.commentEdge.node.body
           local respId = resp.data.addComment.commentEdge.node.id
-          if utils.trim(comment_metadata.body) == utils.trim(respBody) then
-            local comments = self.commentsMetadata
-            for i, c in ipairs(comments) do
-              if tonumber(c.id) == -1 then
-                comments[i].id = respId
-                comments[i].savedBody = respBody
-                comments[i].dirty = false
-                break
-              end
-            end
+          if
+            utils.trim(comment_metadata.body) == utils.trim(respBody)
+            and has_comment_metadata(self, comment_metadata)
+          then
+            comment_metadata.id = respId
+            comment_metadata.savedBody = respBody
+            comment_metadata.dirty = false
             self:refresh_signs_after_save()
           end
         end,
@@ -708,58 +760,56 @@ function OctoBuffer:do_add_thread_comment(comment_metadata)
           local resp = vim.json.decode(output)
           local resp_comment = resp.data.addPullRequestReviewComment.comment
           local comment_end ---@type integer
-          if utils.trim(comment_metadata.body) == utils.trim(resp_comment.body) then
-            local comments = self.commentsMetadata
-            for i, c in ipairs(comments) do
-              if tonumber(c.id) == -1 then
-                comments[i].id = resp_comment.id
-                comments[i].savedBody = resp_comment.body
-                comments[i].dirty = false
-                comment_end = comments[i].endLine
+          if
+            utils.trim(comment_metadata.body) ~= utils.trim(resp_comment.body)
+            or not has_comment_metadata(self, comment_metadata)
+          then
+            return
+          end
+          comment_metadata.id = resp_comment.id
+          comment_metadata.savedBody = resp_comment.body
+          comment_metadata.dirty = false
+          comment_end = comment_metadata.endLine
+
+          local threads = resp_comment.pullRequest.reviewThreads.nodes
+          local review = require("octo.reviews").get_current_review()
+          if review then
+            review:update_threads(threads)
+          end
+
+          self:refresh_signs_after_save()
+
+          -- update thread map
+          local thread_id ---@type string
+          for _, thread in ipairs(threads) do
+            for _, c in ipairs(thread.comments.nodes) do
+              if c.id == resp_comment.id then
+                thread_id = thread.id
                 break
               end
             end
-
-            local threads = resp_comment.pullRequest.reviewThreads.nodes
-            local review = require("octo.reviews").get_current_review()
-            if review then
-              review:update_threads(threads)
-            end
-
-            self:refresh_signs_after_save()
-
-            -- update thread map
-            local thread_id ---@type string
-            for _, thread in ipairs(threads) do
-              for _, c in ipairs(thread.comments.nodes) do
-                if c.id == resp_comment.id then
-                  thread_id = thread.id
-                  break
-                end
-              end
-            end
-            local mark_id ---@type integer
-            for markId, threadMetadata in pairs(self.threadsMetadata) do
-              if threadMetadata.threadId == thread_id then
-                mark_id = markId
-              end
-            end
-            local extmark = vim.api.nvim_buf_get_extmark_by_id(
-              self.bufnr,
-              constants.OCTO_THREAD_NS,
-              tonumber(mark_id) --[[@as integer]],
-              { details = true }
-            )
-            local thread_start = extmark[1]
-            -- update extmark
-            vim.api.nvim_buf_del_extmark(self.bufnr, constants.OCTO_THREAD_NS, tonumber(mark_id) --[[@as integer]])
-            local thread_mark_id = vim.api.nvim_buf_set_extmark(self.bufnr, constants.OCTO_THREAD_NS, thread_start, 0, {
-              end_line = comment_end + 2,
-              end_col = 0,
-            })
-            self.threadsMetadata[tostring(thread_mark_id)] = self.threadsMetadata[tostring(mark_id)]
-            self.threadsMetadata[tostring(mark_id)] = nil
           end
+          local mark_id ---@type integer
+          for markId, threadMetadata in pairs(self.threadsMetadata) do
+            if threadMetadata.threadId == thread_id then
+              mark_id = markId
+            end
+          end
+          local extmark = vim.api.nvim_buf_get_extmark_by_id(
+            self.bufnr,
+            constants.OCTO_THREAD_NS,
+            tonumber(mark_id) --[[@as integer]],
+            { details = true }
+          )
+          local thread_start = extmark[1]
+          -- update extmark
+          vim.api.nvim_buf_del_extmark(self.bufnr, constants.OCTO_THREAD_NS, tonumber(mark_id) --[[@as integer]])
+          local thread_mark_id = vim.api.nvim_buf_set_extmark(self.bufnr, constants.OCTO_THREAD_NS, thread_start, 0, {
+            end_line = comment_end + 2,
+            end_col = 0,
+          })
+          self.threadsMetadata[tostring(thread_mark_id)] = self.threadsMetadata[tostring(mark_id)]
+          self.threadsMetadata[tostring(mark_id)] = nil
         end,
       },
     },
@@ -846,16 +896,13 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
               new_thread.threadId = resp.thread.id
               new_thread.replyTo = new_comment.id
             end
-            if utils.trim(comment_metadata.body) == utils.trim(new_comment.body) then
-              local comments = self.commentsMetadata
-              for i, c in ipairs(comments) do
-                if tonumber(c.id) == -1 then
-                  comments[i].id = new_comment.id
-                  comments[i].savedBody = new_comment.body
-                  comments[i].dirty = false
-                  break
-                end
-              end
+            if
+              utils.trim(comment_metadata.body) == utils.trim(new_comment.body)
+              and has_comment_metadata(self, comment_metadata)
+            then
+              comment_metadata.id = new_comment.id
+              comment_metadata.savedBody = new_comment.body
+              comment_metadata.dirty = false
               local review_threads = resp.thread.pullRequest.reviewThreads.nodes
               if review then
                 review:update_threads(review_threads)
@@ -951,16 +998,13 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
               local r = vim.json.decode(output)
               local resp = r.data.addPullRequestReviewComment
               if not utils.is_blank(resp.comment) then
-                if utils.trim(comment_metadata.body) == utils.trim(resp.comment.body) then
-                  local comments = self.commentsMetadata
-                  for i, c in ipairs(comments) do
-                    if tonumber(c.id) == -1 then
-                      comments[i].id = resp.comment.id
-                      comments[i].savedBody = resp.comment.body
-                      comments[i].dirty = false
-                      break
-                    end
-                  end
+                if
+                  utils.trim(comment_metadata.body) == utils.trim(resp.comment.body)
+                  and has_comment_metadata(self, comment_metadata)
+                then
+                  comment_metadata.id = resp.comment.id
+                  comment_metadata.savedBody = resp.comment.body
+                  comment_metadata.dirty = false
                   if review then
                     local threads = resp.comment.pullRequest.reviewThreads.nodes
                     review:update_threads(threads)
@@ -1004,28 +1048,25 @@ function OctoBuffer:do_add_pull_request_comment(comment_metadata)
       elseif output then
         local resp = vim.json.decode(output)
         if not utils.is_blank(resp) then
-          if utils.trim(comment_metadata.body) == utils.trim(resp.body) then
-            local comments = self.commentsMetadata
-            for i, c in ipairs(comments) do
-              if tonumber(c.id) == -1 then
-                comments[i].id = resp.node_id or resp.id
-                comments[i].databaseId = resp.id
-                comments[i].savedBody = resp.body
-                comments[i].dirty = false
-                comments[i].kind = "PullRequestReviewComment"
-                comments[i].state = "SUBMITTED"
-                comments[i].replyTo = {
-                  id = comment_metadata.replyTo,
-                  url = string.format(
-                    "https://github.com/%s/pull/%d#discussion_r%s",
-                    self.repo,
-                    self.number,
-                    comment_metadata.replyToRest
-                  ),
-                }
-                break
-              end
-            end
+          if
+            utils.trim(comment_metadata.body) == utils.trim(resp.body)
+            and has_comment_metadata(self, comment_metadata)
+          then
+            comment_metadata.id = resp.node_id or resp.id
+            comment_metadata.databaseId = resp.id
+            comment_metadata.savedBody = resp.body
+            comment_metadata.dirty = false
+            comment_metadata.kind = "PullRequestReviewComment"
+            comment_metadata.state = "SUBMITTED"
+            comment_metadata.replyTo = {
+              id = comment_metadata.replyTo,
+              url = string.format(
+                "https://github.com/%s/pull/%d#discussion_r%s",
+                self.repo,
+                self.number,
+                comment_metadata.replyToRest
+              ),
+            }
             self:refresh_signs_after_save()
           end
         else
@@ -1150,6 +1191,15 @@ function OctoBuffer:refresh_signs_after_save()
 
   if config.values.ui.use_statuscolumn then
     require("octo.ui.statuscolumn").redraw(self.bufnr)
+  end
+
+  if self.reload_after_save and not self:has_local_changes() then
+    self.reload_after_save = false
+    vim.schedule(function()
+      if vim.api.nvim_buf_is_valid(self.bufnr) and octo_buffers[self.bufnr] == self then
+        require("octo").load_buffer { bufnr = self.bufnr }
+      end
+    end)
   end
 end
 

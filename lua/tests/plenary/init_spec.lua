@@ -133,6 +133,9 @@ describe("Octo module:", function()
         update_node = function(self, node)
           self.node = node
         end,
+        clear_timeline_loading_indicator = function(self)
+          self.timeline_loading_cleared = true
+        end,
         render_issue = function(self)
           if render_issue then
             render_issue(self)
@@ -1770,7 +1773,7 @@ describe("Octo module:", function()
     assert.is_nil(get_buffer())
   end)
 
-  it("does not overwrite edits made after stale cache is rendered", function()
+  it("keeps stale-cache edits while retaining the complete live model", function()
     local bufnr = create_named_buffer "octo://github.com/owner/repo/issue/17"
     seed_cached_issue { id = "cached", number = 17, title = "Cached issue" }
     local requests, get_buffer = install_async_load_stubs()
@@ -1789,12 +1792,14 @@ describe("Octo module:", function()
 
     requests[1].callback { id = "fresh" }
 
-    assert.are.same("cached", get_buffer().node.id)
+    assert.are.same("fresh", get_buffer().node.id)
+    assert.is_true(get_buffer().dirty)
+    assert.is_true(get_buffer().reload_after_save)
     assert.are.same(1, local_changes)
     assert.is_nil(vim.b[bufnr].octo_cached)
   end)
 
-  it("does not overwrite edits made while the second phase is loading", function()
+  it("keeps shell edits while retaining the complete model for save", function()
     local bufnr = create_named_buffer "octo://owner/repo/pull/17"
     local requests, get_buffer = install_async_load_stubs()
     local local_changes = 0
@@ -1810,7 +1815,10 @@ describe("Octo module:", function()
     buffer.dirty = true
     requests[1].callback { id = "complete" }
 
-    assert.are.same("shell", buffer.node.id)
+    assert.are.same("complete", buffer.node.id)
+    assert.is_true(buffer.dirty)
+    assert.is_true(buffer.reload_after_save)
+    assert.is_true(buffer.timeline_loading_cleared)
     assert.are.same(1, local_changes)
   end)
 
@@ -2053,7 +2061,7 @@ describe("Octo module:", function()
     assert.is_string(failure_message)
   end)
 
-  it("fails shell waiters when local edits skip the complete repaint", function()
+  it("completes shell waiters with full data even when local edits defer painting", function()
     local bufnr = create_named_buffer "octo://owner/repo/issue/17"
     local requests = install_async_load_stubs()
     octo.load_buffer { bufnr = bufnr }
@@ -2067,8 +2075,11 @@ describe("Octo module:", function()
       kind = "issue",
       node = { _loadState = "shell" },
     }
+    local completed = 0
     local failures = 0
-    buffer:when_complete(function() end, function(message)
+    buffer:when_complete(function()
+      completed = completed + 1
+    end, function(message)
       failures = failures + 1
       assert.is_truthy(message)
     end)
@@ -2076,7 +2087,10 @@ describe("Octo module:", function()
 
     requests[1].callback { id = "complete", _loadState = "complete" }
 
-    assert.are.same(1, failures)
+    assert.are.same(1, completed)
+    assert.are.same(0, failures)
+    assert.are.same("complete", buffer.node.id)
+    assert.is_true(buffer.reload_after_save)
   end)
 
   it("clears the loading skeleton and notifies its caller once on terminal failure", function()

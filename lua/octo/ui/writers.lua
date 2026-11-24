@@ -1733,6 +1733,30 @@ function M.write_comment(bufnr, comment, kind, line)
   return start_line, line - 1
 end
 
+---Insert a comment at a 1-based line before existing timeline content.
+---@param bufnr integer
+---@param comment octo.ReviewThreadCommentFragment|octo.fragments.DiscussionComment|octo.fragments.PullRequestReview|octo.fragments.IssueComment|{ replyToRest: string, start_line: integer, end_line: integer, diffSide: string }
+---@param kind string
+---@param line integer
+---@return integer start_line, integer end_line
+function M.insert_comment(bufnr, comment, kind, line)
+  local body = utils.trim(string.gsub(comment.body, "\r\n", "\n"))
+  if vim.startswith(body, constants.NO_BODY_MSG) or utils.is_blank(body) then
+    body = " "
+  end
+  local line_count = 2 + #vim.split(body, "\n", { plain = true }) + 1
+  if utils.count_reactions(comment.reactionGroups) > 0 then
+    line_count = line_count + 2
+  end
+
+  local placeholders = {} ---@type string[]
+  for _ = 1, line_count do
+    placeholders[#placeholders + 1] = ""
+  end
+  vim.api.nvim_buf_set_lines(bufnr, line - 1, line - 1, false, placeholders)
+  return M.write_comment(bufnr, comment, kind, line)
+end
+
 ---@param bufnr integer
 ---@param review octo.fragments.PullRequestReview
 function M.write_review_decision(bufnr, review)

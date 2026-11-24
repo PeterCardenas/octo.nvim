@@ -1337,6 +1337,33 @@ function M.octo(object, action, ...)
   end
 end
 
+local function add_top_level_comment(buffer, comment, kind)
+  local timeline_line
+  if config.values.timeline_order == "newest_first" and type(buffer.get_timeline_start_line) == "function" then
+    timeline_line = buffer:get_timeline_start_line()
+  end
+
+  local start_line, end_line
+  if timeline_line then
+    start_line, end_line = writers.insert_comment(buffer.bufnr, comment, kind, timeline_line)
+    vim.api.nvim_win_set_cursor(0, { start_line + 2, 0 })
+  else
+    start_line, end_line = writers.write_comment(buffer.bufnr, comment, kind)
+    vim.cmd [[normal Gk]]
+  end
+
+  if timeline_line and kind == "IssueComment" then
+    require("octo.folds").create(buffer.bufnr, start_line + 1, end_line, true)
+  end
+
+  vim.cmd [[startinsert]]
+  local was_modified = vim.bo[buffer.bufnr].modified
+  buffer:render_signs()
+  if was_modified then
+    vim.bo[buffer.bufnr].modified = true
+  end
+end
+
 --- Adds a new comment to an issue/PR or a review thread
 function M.add_pr_issue_or_review_thread_comment(body)
   body = body or " "
@@ -1394,9 +1421,7 @@ function M.add_pr_issue_or_review_thread_comment(body)
   end
 
   if comment_kind == "IssueComment" then
-    writers.write_comment(buffer.bufnr, comment, comment_kind)
-    vim.cmd [[normal Gk]]
-    vim.cmd [[startinsert]]
+    add_top_level_comment(buffer, comment, comment_kind)
   elseif comment_kind == "DiscussionComment" then
     local comment_under_cursor = buffer:get_comment_at_cursor()
     if not utils.is_blank(comment_under_cursor) and vim.fn.confirm("Reply to comment?", "&Yes\n&No", 2) == 1 then
@@ -1413,9 +1438,7 @@ function M.add_pr_issue_or_review_thread_comment(body)
       vim.fn.execute(":" .. comment_under_cursor.bufferEndLine + 3)
       vim.cmd [[startinsert]]
     else
-      writers.write_comment(buffer.bufnr, comment, comment_kind)
-      vim.cmd [[normal Gk]]
-      vim.cmd [[startinsert]]
+      add_top_level_comment(buffer, comment, comment_kind)
     end
   elseif comment_kind == "PullRequestReviewComment" or comment_kind == "PullRequestComment" then
     vim.api.nvim_buf_set_lines(

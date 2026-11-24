@@ -902,8 +902,10 @@ function M.load_buffer(opts)
 
     local octo_buf = octo_buffers[bufnr]
     if has_local_changes() then
-      if octo_buf and type(octo_buf.fail_completion_waiters) == "function" then
-        octo_buf:fail_completion_waiters "Local edits prevented completing the Octo buffer load"
+      if octo_buf then
+        octo_buf.reload_after_save = true
+        octo_buf:update_node(obj)
+        octo_buf:clear_timeline_loading_indicator()
       end
       clear_cached_mark(bufnr)
       finish_load()
