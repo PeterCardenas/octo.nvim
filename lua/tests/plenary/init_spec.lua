@@ -1824,6 +1824,28 @@ describe("Octo module:", function()
     assert.is_nil(vim.b[bufnr].octo_cached)
   end)
 
+  it("keeps the complete render visible while a post-save refresh receives its shell", function()
+    local bufnr = create_named_buffer "octo://owner/repo/issue/17"
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "complete saved view" })
+    local complete_model = {
+      node = { _loadState = "complete" },
+      has_local_changes = function()
+        return false
+      end,
+    }
+    _G.octo_buffers[bufnr] = complete_model
+    local requests, get_buffer = install_async_load_stubs()
+
+    octo.load_buffer { bufnr = bufnr, retain_complete_render = true }
+    requests[1].opts.on_shell { id = "shell", _loadState = "shell" }
+
+    assert.are.same(complete_model, _G.octo_buffers[bufnr])
+    assert.are.same({ "complete saved view" }, vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
+
+    requests[1].callback { id = "full", _loadState = "complete" }
+    assert.are.same("full", get_buffer().node.id)
+  end)
+
   it("keeps shell edits while retaining the complete model for save", function()
     local bufnr = create_named_buffer "octo://owner/repo/pull/17"
     local requests, get_buffer = install_async_load_stubs()

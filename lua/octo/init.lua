@@ -164,6 +164,7 @@ end
 ---@field on_reload? fun()
 ---@field on_error? fun()
 ---@field discard_local_changes? boolean
+---@field retain_complete_render? boolean
 
 ---@param octo_buffer OctoBuffer
 ---@param live_complete? boolean
@@ -1000,6 +1001,9 @@ function M.load_buffer(opts)
       end
       local octo_buf = octo_buffers[bufnr]
       if has_local_changes() then
+        return
+      end
+      if opts.retain_complete_render and octo_buf and octo_buf.node._loadState == "complete" then
         return
       end
       if cached_full_rendered or (is_cached and fresh_shell_rendered) then

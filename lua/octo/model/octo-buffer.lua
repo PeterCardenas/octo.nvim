@@ -1263,7 +1263,7 @@ function OctoBuffer:refresh_signs_after_save()
     self.reload_after_save = false
     vim.schedule(function()
       if vim.api.nvim_buf_is_valid(self.bufnr) and octo_buffers[self.bufnr] == self then
-        require("octo").load_buffer { bufnr = self.bufnr }
+        require("octo").load_buffer { bufnr = self.bufnr, retain_complete_render = true }
       end
     end)
   end
