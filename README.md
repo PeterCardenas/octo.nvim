@@ -23,7 +23,9 @@
 
 Edit and review GitHub issues, pull requests, and discussions from the comfort of your favorite editor.
 
-Just edit the title, body, or comments as a regular buffer and use `:w(rite)` to sync with GitHub.
+Just edit the title, body, or comments as a regular buffer and use `:w(rite)` to sync with GitHub. A
+comment draft cannot be deleted while its create request is in flight; wait for the save to finish,
+then delete it.
 
 [<img src="https://cdn.buymeacoffee.com/buttons/v2/default-blue.png" alt="BuyMeACoffee" width="140">](https://www.buymeacoffee.com/pwntester)
 

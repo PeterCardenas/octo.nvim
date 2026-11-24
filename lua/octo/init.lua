@@ -156,6 +156,9 @@ function M.save_buffer()
   buffer:save()
 end
 
+---@class ReloadDiscardSnapshot
+---@field buffer OctoBuffer?
+
 ---@class ReloadOpts
 ---@field bufnr number
 ---@field verbose? boolean
@@ -164,7 +167,14 @@ end
 ---@field on_reload? fun()
 ---@field on_error? fun()
 ---@field discard_local_changes? boolean
+---@field discard_snapshot? ReloadDiscardSnapshot
 ---@field retain_complete_render? boolean
+
+---@param buffer OctoBuffer?
+---@return ReloadDiscardSnapshot
+local function capture_reload_discard_snapshot(buffer)
+  return { buffer = buffer }
+end
 
 ---@param octo_buffer OctoBuffer
 ---@param live_complete? boolean
@@ -243,6 +253,10 @@ function M.load_buffer(opts)
       return
     end
     id = number
+  end
+
+  if opts.discard_local_changes and not opts.discard_snapshot then
+    opts.discard_snapshot = capture_reload_discard_snapshot(octo_buffers[bufnr])
   end
 
   if not opts.auth_context_resolved then
@@ -414,13 +428,14 @@ function M.load_buffer(opts)
   end
 
   local function has_local_changes()
-    if opts.discard_local_changes then
+    local current_buffer = octo_buffers[bufnr]
+    -- A force reload discards the model that existed at dispatch, never a replacement shell.
+    if opts.discard_local_changes and opts.discard_snapshot and current_buffer == opts.discard_snapshot.buffer then
       return false
     end
     if vim.bo[bufnr].modified then
       return true
     end
-    local current_buffer = octo_buffers[bufnr]
     return current_buffer ~= nil and current_buffer:has_local_changes()
   end
 

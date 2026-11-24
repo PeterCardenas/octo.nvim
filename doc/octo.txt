@@ -17,7 +17,8 @@ Use `gO` to access the contents of this helpfile.
 USAGE                                           *octo-usage*
 
 Edit the issue title, body, or comments, as a regular buffer and use `:w(rite)`
-to sync the issue with GitHub.
+to sync the issue with GitHub. A comment draft cannot be deleted while its create
+request is in flight; wait for the save to finish, then delete it.
 
 
 HEALTH CHECK                                    *octo-health*

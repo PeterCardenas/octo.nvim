@@ -8,6 +8,8 @@ local M = {}
 ---@field body string
 ---@field dirty boolean
 ---@field creating? boolean
+---@field updating? boolean
+---@field queuedBody? string
 ---@field extmark? integer
 ---@field startLine? integer
 ---@field endLine? integer
@@ -44,6 +46,9 @@ function CommentMetadata:new(opts)
     id = opts.id,
     databaseId = opts.databaseId,
     dirty = opts.dirty or false,
+    creating = opts.creating,
+    updating = opts.updating,
+    queuedBody = opts.queuedBody,
     savedBody = opts.savedBody,
     body = opts.body,
     extmark = opts.extmark,

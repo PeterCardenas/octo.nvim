@@ -56,6 +56,57 @@ local function has_comment_metadata(self, target)
   return false
 end
 
+---@param self OctoBuffer
+---@param mark_id string
+---@param comment_end integer
+local function extend_thread_end(self, mark_id, comment_end)
+  local numeric_mark_id = tonumber(mark_id)
+  if not numeric_mark_id then
+    return
+  end
+  local mark =
+    vim.api.nvim_buf_get_extmark_by_id(self.bufnr, constants.OCTO_THREAD_NS, numeric_mark_id, { details = true })
+  if not mark[1] or not mark[3] then
+    return
+  end
+
+  local previous_end = mark[3].end_row
+  if not previous_end then
+    return
+  end
+  local next_end = math.max(previous_end, comment_end + 2)
+  if next_end == previous_end then
+    return
+  end
+
+  local thread_metadata = self.threadsMetadata[mark_id]
+  vim.api.nvim_buf_del_extmark(self.bufnr, constants.OCTO_THREAD_NS, numeric_mark_id)
+  local new_mark_id = vim.api.nvim_buf_set_extmark(self.bufnr, constants.OCTO_THREAD_NS, mark[1], 0, {
+    end_line = next_end,
+    end_col = 0,
+  })
+  self.threadsMetadata[tostring(new_mark_id)] = thread_metadata
+  self.threadsMetadata[mark_id] = nil
+end
+
+---@param self OctoBuffer
+---@param comment_metadata CommentMetadata
+---@return string?
+local function find_thread_mark_for_reply(self, comment_metadata)
+  local reply_to = type(comment_metadata.replyTo) == "table" and comment_metadata.replyTo.id or comment_metadata.replyTo
+  for mark_id, thread in pairs(self.threadsMetadata) do
+    if
+      (
+        comment_metadata.replyToRest
+        and thread.replyToRest
+        and tostring(comment_metadata.replyToRest) == tostring(thread.replyToRest)
+      ) or (reply_to and thread.replyTo and tostring(reply_to) == tostring(thread.replyTo))
+    then
+      return mark_id
+    end
+  end
+end
+
 ---OctoBuffer constructor.
 ---@param opts {
 ---  bufnr: integer,
@@ -832,35 +883,16 @@ function OctoBuffer:do_add_thread_comment(comment_metadata)
               end
             end
           end
-          local mark_id ---@type integer
-          for markId, threadMetadata in pairs(self.threadsMetadata) do
-            if threadMetadata.threadId == thread_id then
-              mark_id = markId
+          local mark_id ---@type string?
+          for existing_mark_id, thread_metadata in pairs(self.threadsMetadata) do
+            if thread_metadata.threadId == thread_id then
+              mark_id = existing_mark_id
             end
           end
-          local numeric_mark_id = tonumber(mark_id)
-          if not numeric_mark_id then
-            return
+          if mark_id then
+            -- Keep the last visually inserted reply inside the live thread after callbacks race.
+            extend_thread_end(self, mark_id, comment_end)
           end
-          local extmark = vim.api.nvim_buf_get_extmark_by_id(
-            self.bufnr,
-            constants.OCTO_THREAD_NS,
-            numeric_mark_id,
-            { details = true }
-          )
-          if not extmark[1] then
-            return
-          end
-          local thread_start = extmark[1]
-          local thread_end = math.max(extmark[3].end_row, comment_end + 2)
-          -- Preserve the furthest live reply when concurrent saves finish out of order.
-          vim.api.nvim_buf_del_extmark(self.bufnr, constants.OCTO_THREAD_NS, numeric_mark_id)
-          local thread_mark_id = vim.api.nvim_buf_set_extmark(self.bufnr, constants.OCTO_THREAD_NS, thread_start, 0, {
-            end_line = thread_end,
-            end_col = 0,
-          })
-          self.threadsMetadata[tostring(thread_mark_id)] = self.threadsMetadata[tostring(mark_id)]
-          self.threadsMetadata[tostring(mark_id)] = nil
         end,
       },
     },
@@ -1127,6 +1159,11 @@ function OctoBuffer:do_add_pull_request_comment(comment_metadata)
                 comment_metadata.replyToRest
               ),
             }
+            self:update_metadata()
+            local mark_id = find_thread_mark_for_reply(self, comment_metadata)
+            if mark_id and comment_metadata.endLine then
+              extend_thread_end(self, mark_id, comment_metadata.endLine)
+            end
             self:refresh_signs_after_save()
           end
         else
@@ -1143,22 +1180,39 @@ end
 
 ---Update a comment's metadata
 ---@param comment_metadata CommentMetadata
-function OctoBuffer:do_update_comment(comment_metadata)
-  -- update comment/reply
-  local update_query ---@type string
-  if comment_metadata.kind == "IssueComment" then
-    update_query = graphql("update_issue_comment_mutation", comment_metadata.id, comment_metadata.body)
-  elseif comment_metadata.kind == "PullRequestReviewComment" then
-    update_query = graphql("update_pull_request_review_comment_mutation", comment_metadata.id, comment_metadata.body)
-  elseif comment_metadata.kind == "PullRequestReview" then
-    update_query = graphql("update_pull_request_review_mutation", comment_metadata.id, comment_metadata.body)
-  elseif comment_metadata.kind == "DiscussionComment" then
-    update_query = graphql("update_discussion_comment_mutation", comment_metadata.id, comment_metadata.body)
+---@param body? string Body requested by a save while a prior update is in flight.
+function OctoBuffer:do_update_comment(comment_metadata, body)
+  if comment_metadata.updating then
+    comment_metadata.queuedBody = body or comment_metadata.body
+    return
   end
+
+  local submitted_body = body or comment_metadata.body
+  local update_query ---@type string?
+  if comment_metadata.kind == "IssueComment" then
+    update_query = graphql("update_issue_comment_mutation", comment_metadata.id, submitted_body)
+  elseif comment_metadata.kind == "PullRequestReviewComment" then
+    update_query = graphql("update_pull_request_review_comment_mutation", comment_metadata.id, submitted_body)
+  elseif comment_metadata.kind == "PullRequestReview" then
+    update_query = graphql("update_pull_request_review_mutation", comment_metadata.id, submitted_body)
+  elseif comment_metadata.kind == "DiscussionComment" then
+    update_query = graphql("update_discussion_comment_mutation", comment_metadata.id, submitted_body)
+  end
+  if not update_query then
+    return
+  end
+
+  comment_metadata.updating = true
   gh.api.graphql {
     f = { query = update_query },
     opts = {
       cb = gh.create_callback {
+        failure = function(message)
+          comment_metadata.updating = nil
+          comment_metadata.queuedBody = nil
+          self:refresh_signs_after_save()
+          utils.error(message)
+        end,
         success = function(output)
           ---@type octo.mutations.UpdateIssueComment|octo.mutations.UpdateDiscussionComment|octo.mutations.UpdatePullRequestReviewComment|octo.mutations.UpdatePullRequestReview
           local resp = vim.json.decode(output)
@@ -1180,16 +1234,17 @@ function OctoBuffer:do_update_comment(comment_metadata)
             resp_comment = resp.data.updatePullRequestReview.pullRequestReview
           end
 
-          if resp_comment and utils.trim(comment_metadata.body) == utils.trim(resp_comment.body) then
-            local comments = self.commentsMetadata
-            for i, c in ipairs(comments) do
-              if c.id == comment_metadata.id then
-                comments[i].savedBody = comment_metadata.body
-                comments[i].dirty = false
-                break
-              end
-            end
-            self:refresh_signs_after_save()
+          comment_metadata.updating = nil
+          if resp_comment and utils.trim(submitted_body) == utils.trim(resp_comment.body) then
+            comment_metadata.savedBody = resp_comment.body
+          end
+          self:update_metadata()
+          local queued_body = comment_metadata.queuedBody
+          comment_metadata.queuedBody = nil
+          self:refresh_signs_after_save()
+
+          if queued_body and queued_body ~= submitted_body then
+            self:do_update_comment(comment_metadata, queued_body)
           end
         end,
       },

@@ -1533,6 +1533,11 @@ function M.delete_comment()
     utils.error "The cursor does not seem to be located at any comment"
     return
   end
+  if tonumber(comment.id) == -1 and comment.creating then
+    utils.error "Cannot delete a comment while it is being created; wait for the save to finish, then delete it."
+    return
+  end
+
   local choice = vim.fn.confirm("Delete comment?", "&Yes\n&No\n&Cancel", 2)
   if choice ~= 1 then
     return
@@ -1546,7 +1551,9 @@ function M.delete_comment()
       buffer = current_buffer
       local live_comment
       for _, candidate in ipairs(buffer.commentsMetadata or {}) do
-        if candidate.id == target_id then
+        local matches_target = tonumber(target_id) == -1 and candidate.extmark == target_extmark
+          or tonumber(target_id) ~= -1 and candidate.id == target_id
+        if matches_target then
           live_comment = candidate
           break
         end
@@ -2642,8 +2649,9 @@ function M.reaction_action(reaction)
               reaction_line + 1
             )
           elseif action == "add" and not has_reaction_line then
+            local timeline_line = current_buffer:get_timeline_start_line()
             vim.api.nvim_buf_set_lines(bufnr, reaction_line - 1, reaction_line - 1, false, { "", "" })
-            if id == current_buffer.node.id then
+            if id == current_buffer.node.id and timeline_line == reaction_line then
               current_buffer:shift_timeline_start(2)
             end
           end
