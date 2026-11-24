@@ -1706,7 +1706,7 @@ function M.write_comment(bufnr, comment, kind, line)
       id = comment.id,
       databaseId = comment.databaseId,
       dirty = false,
-      savedBody = comment_body,
+      savedBody = tonumber(comment.id) == -1 and "" or comment_body,
       body = comment_body,
       extmark = comment_mark,
       vtExtmark = vt_extmark,

@@ -84,11 +84,16 @@ end
 
 ---@param self OctoBuffer
 ---@param metadata CommentMetadata
-local function apply_queued_create_body(self, metadata)
+---@param originating_review? Review
+---@param review_was_captured? boolean
+local function apply_queued_create_body(self, metadata, originating_review, review_was_captured)
   local queued_body = metadata.queuedBody
   metadata.queuedBody = nil
   if queued_body and queued_body ~= metadata.savedBody then
-    self:do_update_comment(metadata, queued_body)
+    self:do_update_comment(metadata, queued_body, originating_review, review_was_captured)
+    if is_live_comment_metadata(self, metadata) then
+      self:refresh_signs_after_save()
+    end
   end
 end
 
@@ -951,6 +956,8 @@ end
 ---Replies to a review comment thread
 ---@param comment_metadata CommentMetadata
 function OctoBuffer:do_add_thread_comment(comment_metadata)
+  -- Keep late thread reconciliation on the review that dispatched this mutation.
+  local originating_review = require("octo.reviews").get_current_review()
   -- create new thread reply
   local query = graphql(
     "add_pull_request_review_comment_mutation",
@@ -977,7 +984,7 @@ function OctoBuffer:do_add_thread_comment(comment_metadata)
     end
     comment_metadata.id = resp_comment.id
     comment_metadata.savedBody = resp_comment.body
-    apply_queued_create_body(self, comment_metadata)
+    apply_queued_create_body(self, comment_metadata, originating_review, true)
 
     local threads = resp_comment.pullRequest.reviewThreads.nodes
     if not is_live_comment_metadata(self, comment_metadata) then
@@ -985,9 +992,8 @@ function OctoBuffer:do_add_thread_comment(comment_metadata)
     end
     self:update_metadata()
     local comment_end = comment_metadata.endLine
-    local review = require("octo.reviews").get_current_review()
-    if review then
-      review:update_threads(threads)
+    if originating_review then
+      originating_review:update_threads(threads)
     end
     self:refresh_signs_after_save()
 
@@ -1108,7 +1114,7 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
           end
           self:refresh_signs_after_save()
         end
-        apply_queued_create_body(self, comment_metadata)
+        apply_queued_create_body(self, comment_metadata, review, true)
       end
     end)
   elseif review_level == "COMMIT" then
@@ -1199,21 +1205,24 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
       end, function(output)
         ---@type octo.mutations.AddPullRequestReviewCommitThread
         local resp = vim.json.decode(output).data.addPullRequestReviewComment
-        comment_metadata.creating = nil
-        if utils.is_blank(resp.comment) then
+        local resp_comment = type(resp) == "table" and resp.comment or nil
+        if type(resp_comment) ~= "table" then
           error "GitHub returned no review comment"
         end
+        validate_created_comment(resp_comment.id, resp_comment.body)
+        comment_metadata.creating = nil
         if has_comment_metadata(self, comment_metadata) then
-          comment_metadata.id = resp.comment.id
-          comment_metadata.savedBody = resp.comment.body
+          comment_metadata.id = resp_comment.id
+          comment_metadata.savedBody = resp_comment.body
           if is_live_comment_metadata(self, comment_metadata) then
             self:update_metadata()
             if review then
-              local threads = resp.comment.pullRequest.reviewThreads.nodes
+              local threads = resp_comment.pullRequest.reviewThreads.nodes
               review:update_threads(threads)
             end
             self:refresh_signs_after_save()
           end
+          apply_queued_create_body(self, comment_metadata, review, true)
         end
       end)
     end
@@ -1258,7 +1267,7 @@ function OctoBuffer:do_add_pull_request_comment(comment_metadata)
     comment_metadata.savedBody = resp.body
     comment_metadata.kind = "PullRequestReviewComment"
     comment_metadata.state = "SUBMITTED"
-    apply_queued_create_body(self, comment_metadata)
+    apply_queued_create_body(self, comment_metadata, current_review, true)
     comment_metadata.replyTo = {
       id = comment_metadata.replyTo,
       url = string.format(
@@ -1283,10 +1292,16 @@ end
 ---Update a comment's metadata
 ---@param comment_metadata CommentMetadata
 ---@param body? string Body requested by a save while a prior update is in flight.
-function OctoBuffer:do_update_comment(comment_metadata, body)
+---@param originating_review? Review
+---@param review_was_captured? boolean
+function OctoBuffer:do_update_comment(comment_metadata, body, originating_review, review_was_captured)
   if comment_metadata.updating then
     comment_metadata.queuedBody = body or comment_metadata.body
     return
+  end
+
+  if comment_metadata.kind == "PullRequestReviewComment" and not review_was_captured then
+    originating_review = require("octo.reviews").get_current_review()
   end
 
   local submitted_body = body or comment_metadata.body
@@ -1339,17 +1354,16 @@ function OctoBuffer:do_update_comment(comment_metadata, body)
 
     if is_live_comment_metadata(self, comment_metadata) then
       self:update_metadata()
-      if threads then
-        local review = require("octo.reviews").get_current_review()
-        if review then
-          review:update_threads(threads)
-        end
+      if threads and originating_review then
+        originating_review:update_threads(threads)
       end
-      self:refresh_signs_after_save()
     end
 
     if queued_body and queued_body ~= submitted_body then
-      self:do_update_comment(comment_metadata, queued_body)
+      self:do_update_comment(comment_metadata, queued_body, originating_review, true)
+    end
+    if is_live_comment_metadata(self, comment_metadata) then
+      self:refresh_signs_after_save()
     end
   end)
 end

@@ -1705,37 +1705,38 @@ function M.delete_comment()
             return
           end
 
-          if
-            comment.kind == "PullRequestReviewComment"
-            and comment.state == "PENDING"
-            and originating_review
-            and tostring(comment.reviewId) == tostring(originating_review.id)
-          then
+          if comment.kind == "PullRequestReviewComment" and originating_review then
             local review = originating_review
             local threads = resp.data.deletePullRequestReviewComment.pullRequestReview.pullRequest.reviewThreads.nodes
+            local deleted_pending_comment = comment.state == "PENDING"
+              and tostring(comment.reviewId) == tostring(review.id)
 
-            -- check if there is still at least a PENDING comment
-            local review_was_deleted = true
-            for _, thread in ipairs(threads) do
-              for _, c in ipairs(thread.comments.nodes) do
-                if c.state == "PENDING" then
-                  review_was_deleted = false
-                  break
+            if deleted_pending_comment then
+              -- Deleting the last pending comment closes its review; start a new review for the remaining threads.
+              local review_was_deleted = true
+              for _, thread in ipairs(threads) do
+                for _, c in ipairs(thread.comments.nodes) do
+                  if c.state == "PENDING" then
+                    review_was_deleted = false
+                    break
+                  end
                 end
               end
-            end
-            if review_was_deleted then
-              -- we deleted the last pending comment and therefore GitHub closed the review, create a new one
-              review:create(function(resp)
-                review.id = resp.data.addPullRequestReview.pullRequestReview.id
-                local updated_threads = resp.data.addPullRequestReview.pullRequestReview.pullRequest.reviewThreads.nodes
-                review:update_threads(updated_threads)
-              end)
+              if review_was_deleted then
+                review:create(function(resp)
+                  review.id = resp.data.addPullRequestReview.pullRequestReview.id
+                  local updated_threads =
+                    resp.data.addPullRequestReview.pullRequestReview.pullRequest.reviewThreads.nodes
+                  review:update_threads(updated_threads)
+                end)
+              else
+                review:update_threads(threads)
+              end
             else
+              -- The thread list belongs to the PR, even when deleting a submitted review comment.
               review:update_threads(threads)
             end
 
-            -- check if we removed the last comment of a thread
             local thread_was_deleted = true
             for _, thread in ipairs(threads) do
               if threadId == thread.id then
