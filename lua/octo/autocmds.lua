@@ -65,7 +65,7 @@ function M.setup()
     group = "octo_autocmds",
     pattern = { "octo://*" },
     callback = function(ev)
-      require("octo").load_buffer { bufnr = ev.buf }
+      require("octo").load_buffer { bufnr = ev.buf, discard_local_changes = vim.v.cmdbang == 1 }
     end,
   })
   define({ "BufWriteCmd" }, {

@@ -1482,25 +1482,42 @@ M.add_pr_issue_or_review_thread_comment_reply = function()
   end
 
   local reply_body = format_reply(comment.body)
+  local quoted_line_count = #vim.split(comment.body, "\n", { plain = true })
+  local existing_drafts = {}
+  for _, metadata in ipairs(buffer.commentsMetadata or {}) do
+    existing_drafts[metadata] = true
+  end
   M.add_pr_issue_or_review_thread_comment(reply_body)
 
-  -- Position cursor after the quoted content for replies
-  vim.schedule(function()
-    local current_line = vim.api.nvim_win_get_cursor(0)[1]
-    local lines = vim.api.nvim_buf_get_lines(buffer.bufnr, current_line - 10, current_line + 5, false)
+  local reply_draft
+  for _, metadata in ipairs(buffer.commentsMetadata or {}) do
+    if metadata.id == -1 and not existing_drafts[metadata] then
+      reply_draft = metadata
+      break
+    end
+  end
 
-    -- Find the last line with quoted content and position cursor after it
-    for i = #lines, 1, -1 do
-      local line = lines[i]
-      if line and line:match "^>" then
-        -- Found last quoted line, position cursor at the end and create new line for response
-        local target_line = current_line - 10 + i
-        vim.api.nvim_win_set_cursor(0, { target_line, #line })
-        vim.cmd [[startinsert!]]
-        -- Add two newlines to create space for typing the response
-        vim.api.nvim_feedkeys("\n\n", "n", false)
-        return
-      end
+  -- Use the created draft's extmark so long quotes do not depend on a fixed scan window.
+  vim.schedule(function()
+    if not reply_draft then
+      return
+    end
+    local mark = vim.api.nvim_buf_get_extmark_by_id(
+      buffer.bufnr,
+      constants.OCTO_COMMENT_NS,
+      reply_draft.extmark,
+      { details = true }
+    )
+    if not mark[1] then
+      return
+    end
+    local body_start = utils.get_extmark_region(buffer.bufnr, mark)
+    local target_line = body_start + quoted_line_count
+    local line = vim.api.nvim_buf_get_lines(buffer.bufnr, target_line - 1, target_line, false)[1]
+    if line and line:match "^>" then
+      vim.api.nvim_win_set_cursor(0, { target_line, #line })
+      vim.cmd [[startinsert!]]
+      vim.api.nvim_feedkeys("\n\n", "n", false)
     end
   end)
 end
@@ -1516,38 +1533,58 @@ function M.delete_comment()
     utils.error "The cursor does not seem to be located at any comment"
     return
   end
-  local start_line = comment.bufferStartLine
-  local end_line = comment.bufferEndLine
-
   local choice = vim.fn.confirm("Delete comment?", "&Yes\n&No\n&Cancel", 2)
   if choice ~= 1 then
     return
   end
 
+  local target_id = comment.id
+  local target_extmark = comment.extmark
   local function remove_comment_from_buffer()
+    local current_buffer = _G.octo_buffers and _G.octo_buffers[buffer.bufnr]
+    if current_buffer then
+      buffer = current_buffer
+      local live_comment
+      for _, candidate in ipairs(buffer.commentsMetadata or {}) do
+        if candidate.id == target_id then
+          live_comment = candidate
+          break
+        end
+      end
+      if not live_comment then
+        return false
+      end
+      comment = live_comment
+    elseif comment.extmark ~= target_extmark then
+      return false
+    end
+
+    local mark =
+      vim.api.nvim_buf_get_extmark_by_id(buffer.bufnr, constants.OCTO_COMMENT_NS, comment.extmark, { details = true })
+    if not mark[1] or not mark[3] then
+      return false
+    end
+    local live_start_line = mark[1] + 1
+    local live_end_line = mark[3].end_row + 1
+    local first_line = math.max(0, live_start_line - 2)
+    local last_line = live_end_line + (comment.reactionLine and 1 or -1)
+    vim.api.nvim_buf_set_lines(buffer.bufnr, first_line, last_line, false, {})
     if comment.reactionLine then
-      vim.api.nvim_buf_set_lines(buffer.bufnr, start_line - 2, end_line + 1, false, {})
-      vim.api.nvim_buf_clear_namespace(buffer.bufnr, constants.OCTO_REACTIONS_VT_NS, start_line - 2, end_line + 1)
-    else
-      vim.api.nvim_buf_set_lines(buffer.bufnr, start_line - 2, end_line - 1, false, {})
+      vim.api.nvim_buf_clear_namespace(buffer.bufnr, constants.OCTO_REACTIONS_VT_NS, first_line, last_line)
     end
     if comment.vtExtmark then
       vim.api.nvim_buf_del_extmark(buffer.bufnr, constants.OCTO_COMMENT_VT_NS, comment.vtExtmark)
     end
     vim.api.nvim_buf_del_extmark(buffer.bufnr, constants.OCTO_COMMENT_NS, comment.extmark)
 
-    local comments = buffer.commentsMetadata
-    if not comments then
-      return
-    end
-
     local updated = {}
-    for _, c in ipairs(comments) do
-      if c.extmark ~= comment.extmark then
-        table.insert(updated, c)
+    for _, candidate in ipairs(buffer.commentsMetadata or {}) do
+      if candidate.extmark ~= comment.extmark then
+        table.insert(updated, candidate)
       end
     end
     buffer.commentsMetadata = updated
+    return true
   end
 
   local function close_review_thread_buffer()
@@ -1585,7 +1622,7 @@ function M.delete_comment()
     end
 
     remove_comment_from_buffer()
-    buffer:render_signs()
+    buffer:refresh_signs_after_save()
     return
   end
 
@@ -1616,7 +1653,9 @@ function M.delete_comment()
           -- In issue buffers, we should hide the thread snippet
           local resp = vim.json.decode(output)
 
-          remove_comment_from_buffer()
+          if not remove_comment_from_buffer() then
+            return
+          end
 
           if comment.kind == "PullRequestReviewComment" then
             local review = reviews.get_current_review()
@@ -1663,7 +1702,7 @@ function M.delete_comment()
           end
 
           if vim.api.nvim_buf_is_valid(buffer.bufnr) then
-            buffer:render_signs()
+            buffer:refresh_signs_after_save()
           end
         end,
       },
@@ -2604,6 +2643,9 @@ function M.reaction_action(reaction)
             )
           elseif action == "add" and not has_reaction_line then
             vim.api.nvim_buf_set_lines(bufnr, reaction_line - 1, reaction_line - 1, false, { "", "" })
+            if id == current_buffer.node.id then
+              current_buffer:shift_timeline_start(2)
+            end
           end
           current_buffer:update_reactions_for_target(id, reaction_groups, reaction_line)
           if has_reactions then

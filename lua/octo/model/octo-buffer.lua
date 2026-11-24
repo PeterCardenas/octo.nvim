@@ -35,6 +35,8 @@ local timeline_start_ns = vim.api.nvim_create_namespace "octo_timeline_start"
 ---@field threadsMetadata ThreadMetadata[]
 ---@field private node octo.PullRequest|octo.Issue|octo.Release|octo.Discussion|octo.Repository|table
 ---@field private complete_waiters? octo.BufferCompletionWaiter[]
+---@field private save_waiting_for_complete? boolean
+---@field private completion_failure? string
 ---@field reload_after_save? boolean
 ---@field taggable_users? string[] list of taggable users for the buffer. Trigger with @
 ---@field owner? string
@@ -139,6 +141,19 @@ function OctoBuffer:get_timeline_start_line()
   return mark[2] + 1
 end
 
+---Move the timeline boundary when body reactions add rows at its exact location.
+---@param line_delta integer
+function OctoBuffer:shift_timeline_start(line_delta)
+  local mark = vim.api.nvim_buf_get_extmarks(self.bufnr, timeline_start_ns, 0, -1, {})[1]
+  if not mark then
+    return
+  end
+  vim.api.nvim_buf_set_extmark(self.bufnr, timeline_start_ns, math.max(0, mark[2] + line_delta), 0, {
+    id = mark[1],
+    right_gravity = false,
+  })
+end
+
 local function drain_completion_waiters(self, failure_message)
   local waiters = self.complete_waiters
   self.complete_waiters = nil
@@ -157,6 +172,7 @@ function OctoBuffer:update_node(node)
   local shell_was_replaced = self.node._loadState == "shell" and node._loadState ~= "shell"
   self.node = node
   if shell_was_replaced then
+    self.completion_failure = nil
     drain_completion_waiters(self)
   end
 end
@@ -175,6 +191,9 @@ end
 
 ---@param message string
 function OctoBuffer:fail_completion_waiters(message)
+  if message ~= "Octo buffer load was cancelled" then
+    self.completion_failure = message
+  end
   drain_completion_waiters(self, message)
 end
 
@@ -540,11 +559,24 @@ function OctoBuffer:save()
   end
 
   if self.node and self.node._loadState == "shell" then
+    if self.completion_failure then
+      utils.error("Cannot save until issue details reload successfully: " .. self.completion_failure)
+      return
+    end
+    if self.save_waiting_for_complete then
+      return
+    end
+    self.save_waiting_for_complete = true
     self:when_complete(function()
+      self.save_waiting_for_complete = false
       if vim.api.nvim_buf_is_valid(self.bufnr) and octo_buffers[self.bufnr] == self then
         self:save()
       end
     end, function(message)
+      self.save_waiting_for_complete = false
+      if message ~= "Octo buffer load was cancelled" then
+        self.completion_failure = message
+      end
       utils.error(message)
     end)
     return
@@ -564,27 +596,30 @@ function OctoBuffer:save()
   for _, comment_metadata in ipairs(self.commentsMetadata) do
     if comment_metadata.body ~= comment_metadata.savedBody then
       if comment_metadata.id == -1 then
-        -- we use -1 as an indicator for new comments for which we dont currently have a GH id
-        if comment_metadata.kind == "IssueComment" then
-          self:do_add_issue_comment(comment_metadata)
-        elseif comment_metadata.kind == "DiscussionComment" then
-          self:do_add_discussion_comment(comment_metadata)
-        elseif comment_metadata.kind == "PullRequestReviewComment" then
-          if not utils.is_blank(comment_metadata.replyTo) then
-            if comment_metadata.state == "SUBMITTED" then
-              -- submitted replies use the REST review-comment endpoint, but the
-              -- resulting object is still a review-thread comment.
-              self:do_add_pull_request_comment(comment_metadata)
+        if not comment_metadata.creating then
+          -- Keep one create in flight for each draft until its response binds the remote ID.
+          comment_metadata.creating = true
+          if comment_metadata.kind == "IssueComment" then
+            self:do_add_issue_comment(comment_metadata)
+          elseif comment_metadata.kind == "DiscussionComment" then
+            self:do_add_discussion_comment(comment_metadata)
+          elseif comment_metadata.kind == "PullRequestReviewComment" then
+            if not utils.is_blank(comment_metadata.replyTo) then
+              if comment_metadata.state == "SUBMITTED" then
+                -- submitted replies use the REST review-comment endpoint, but the
+                -- resulting object is still a review-thread comment.
+                self:do_add_pull_request_comment(comment_metadata)
+              else
+                -- comment is a reply to a thread comment in a pending review
+                self:do_add_thread_comment(comment_metadata)
+              end
             else
-              -- comment is a reply to a thread comment in a pending review
-              self:do_add_thread_comment(comment_metadata)
+              -- comment starts a new thread of comments
+              self:do_add_new_thread(comment_metadata)
             end
-          else
-            -- comment starts a new thread of comments
-            self:do_add_new_thread(comment_metadata)
+          elseif comment_metadata.kind == "PullRequestComment" then
+            self:do_add_pull_request_comment(comment_metadata)
           end
-        elseif comment_metadata.kind == "PullRequestComment" then
-          self:do_add_pull_request_comment(comment_metadata)
         end
       else
         -- comment is an existing comment
@@ -689,20 +724,23 @@ function OctoBuffer:do_add_discussion_comment(comment_metadata)
     jq = ".data.addDiscussionComment.comment",
     opts = {
       cb = gh.create_callback {
-        failure = utils.print_err,
+        failure = function(message)
+          comment_metadata.creating = nil
+          utils.error(message)
+        end,
         success = function(output)
           local resp = vim.json.decode(output)
-
-          if
-            utils.trim(comment_metadata.body) ~= utils.trim(resp.body)
-            or not has_comment_metadata(self, comment_metadata)
-          then
+          comment_metadata.creating = nil
+          if not has_comment_metadata(self, comment_metadata) then
             return
           end
 
           comment_metadata.id = resp.id
           comment_metadata.savedBody = resp.body
-          comment_metadata.dirty = false
+          if type(comment_metadata.replyTo) == "string" then
+            comment_metadata.replyTo = { id = comment_metadata.replyTo }
+          end
+          self:update_metadata()
           self:refresh_signs_after_save()
         end,
       },
@@ -721,20 +759,23 @@ function OctoBuffer:do_add_issue_comment(comment_metadata)
     f = { query = add_query },
     opts = {
       cb = gh.create_callback {
+        failure = function(message)
+          comment_metadata.creating = nil
+          utils.error(message)
+        end,
         success = function(output)
           ---@type octo.mutations.AddIssueComment
           local resp = vim.json.decode(output)
-          local respBody = resp.data.addComment.commentEdge.node.body
-          local respId = resp.data.addComment.commentEdge.node.id
-          if
-            utils.trim(comment_metadata.body) == utils.trim(respBody)
-            and has_comment_metadata(self, comment_metadata)
-          then
-            comment_metadata.id = respId
-            comment_metadata.savedBody = respBody
-            comment_metadata.dirty = false
-            self:refresh_signs_after_save()
+          local node = resp.data.addComment.commentEdge.node
+          comment_metadata.creating = nil
+          if not has_comment_metadata(self, comment_metadata) then
+            return
           end
+
+          comment_metadata.id = node.id
+          comment_metadata.savedBody = node.body
+          self:update_metadata()
+          self:refresh_signs_after_save()
         end,
       },
     },
@@ -755,20 +796,22 @@ function OctoBuffer:do_add_thread_comment(comment_metadata)
     f = { query = query },
     opts = {
       cb = gh.create_callback {
+        failure = function(message)
+          comment_metadata.creating = nil
+          utils.print_err(message)
+        end,
         success = function(output)
           ---@type octo.mutations.AddPullRequestReviewComment
           local resp = vim.json.decode(output)
           local resp_comment = resp.data.addPullRequestReviewComment.comment
           local comment_end ---@type integer
-          if
-            utils.trim(comment_metadata.body) ~= utils.trim(resp_comment.body)
-            or not has_comment_metadata(self, comment_metadata)
-          then
+          comment_metadata.creating = nil
+          if not has_comment_metadata(self, comment_metadata) then
             return
           end
           comment_metadata.id = resp_comment.id
           comment_metadata.savedBody = resp_comment.body
-          comment_metadata.dirty = false
+          self:update_metadata()
           comment_end = comment_metadata.endLine
 
           local threads = resp_comment.pullRequest.reviewThreads.nodes
@@ -795,17 +838,25 @@ function OctoBuffer:do_add_thread_comment(comment_metadata)
               mark_id = markId
             end
           end
+          local numeric_mark_id = tonumber(mark_id)
+          if not numeric_mark_id then
+            return
+          end
           local extmark = vim.api.nvim_buf_get_extmark_by_id(
             self.bufnr,
             constants.OCTO_THREAD_NS,
-            tonumber(mark_id) --[[@as integer]],
+            numeric_mark_id,
             { details = true }
           )
+          if not extmark[1] then
+            return
+          end
           local thread_start = extmark[1]
-          -- update extmark
-          vim.api.nvim_buf_del_extmark(self.bufnr, constants.OCTO_THREAD_NS, tonumber(mark_id) --[[@as integer]])
+          local thread_end = math.max(extmark[3].end_row, comment_end + 2)
+          -- Preserve the furthest live reply when concurrent saves finish out of order.
+          vim.api.nvim_buf_del_extmark(self.bufnr, constants.OCTO_THREAD_NS, numeric_mark_id)
           local thread_mark_id = vim.api.nvim_buf_set_extmark(self.bufnr, constants.OCTO_THREAD_NS, thread_start, 0, {
-            end_line = comment_end + 2,
+            end_line = thread_end,
             end_col = 0,
           })
           self.threadsMetadata[tostring(thread_mark_id)] = self.threadsMetadata[tostring(mark_id)]
@@ -824,11 +875,13 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
 
   local review = require("octo.reviews").get_current_review()
   if not review then
+    comment_metadata.creating = nil
     return
   end
   local layout = review.layout
   local file = layout:get_current_file()
   if not file then
+    comment_metadata.creating = nil
     utils.error "No file selected"
     return
   end
@@ -870,10 +923,14 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
       F = { input = input },
       opts = {
         cb = gh.create_callback {
-          failure = utils.print_err,
+          failure = function(message)
+            comment_metadata.creating = nil
+            utils.print_err(message)
+          end,
           success = function(output)
             ---@type octo.mutations.AddPullRequestReviewThread
             local resp = vim.json.decode(output).data.addPullRequestReviewThread
+            comment_metadata.creating = nil
 
             if utils.is_blank(resp) then
               utils.error "Failed to create thread"
@@ -896,13 +953,10 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
               new_thread.threadId = resp.thread.id
               new_thread.replyTo = new_comment.id
             end
-            if
-              utils.trim(comment_metadata.body) == utils.trim(new_comment.body)
-              and has_comment_metadata(self, comment_metadata)
-            then
+            if has_comment_metadata(self, comment_metadata) then
               comment_metadata.id = new_comment.id
               comment_metadata.savedBody = new_comment.body
-              comment_metadata.dirty = false
+              self:update_metadata()
               local review_threads = resp.thread.pullRequest.reviewThreads.nodes
               if review then
                 review:update_threads(review_threads)
@@ -915,6 +969,7 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
     }
   elseif review_level == "COMMIT" then
     if isMultiline then
+      comment_metadata.creating = nil
       utils.error "Can't create a multiline comment at the commit level"
       return
     else
@@ -939,17 +994,20 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
           file.diffhunks, file.left_comment_ranges, file.right_comment_ranges
         local comment_ranges ---@type [integer, integer][]
         if not diffhunks then
+          comment_metadata.creating = nil
           utils.error "Diff hunks not found"
           return
         end
         if comment_metadata.diffSide == "RIGHT" then
           if not right_comment_ranges then
+            comment_metadata.creating = nil
             utils.error "Right comment ranges not found"
             return
           end
           comment_ranges = right_comment_ranges
         elseif comment_metadata.diffSide == "LEFT" then
           if not left_comment_ranges then
+            comment_metadata.creating = nil
             utils.error "Left comment ranges not found"
             return
           end
@@ -993,18 +1051,20 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
         f = { query = query },
         opts = {
           cb = gh.create_callback {
+            failure = function(message)
+              comment_metadata.creating = nil
+              utils.print_err(message)
+            end,
             success = function(output)
               ---@type octo.mutations.AddPullRequestReviewCommitThread
               local r = vim.json.decode(output)
               local resp = r.data.addPullRequestReviewComment
+              comment_metadata.creating = nil
               if not utils.is_blank(resp.comment) then
-                if
-                  utils.trim(comment_metadata.body) == utils.trim(resp.comment.body)
-                  and has_comment_metadata(self, comment_metadata)
-                then
+                if has_comment_metadata(self, comment_metadata) then
                   comment_metadata.id = resp.comment.id
                   comment_metadata.savedBody = resp.comment.body
-                  comment_metadata.dirty = false
+                  self:update_metadata()
                   if review then
                     local threads = resp.comment.pullRequest.reviewThreads.nodes
                     review:update_threads(threads)
@@ -1027,6 +1087,7 @@ end
 function OctoBuffer:do_add_pull_request_comment(comment_metadata)
   local current_review = require("octo.reviews").get_current_review()
   if not utils.is_blank(current_review) then
+    comment_metadata.creating = nil
     utils.error "Please submit or discard the current review before adding a comment"
     return
   end
@@ -1044,14 +1105,13 @@ function OctoBuffer:do_add_pull_request_comment(comment_metadata)
     headers = { headers.json },
     cb = function(output, stderr)
       if not utils.is_blank(stderr) then
+        comment_metadata.creating = nil
         utils.error(stderr)
       elseif output then
         local resp = vim.json.decode(output)
+        comment_metadata.creating = nil
         if not utils.is_blank(resp) then
-          if
-            utils.trim(comment_metadata.body) == utils.trim(resp.body)
-            and has_comment_metadata(self, comment_metadata)
-          then
+          if has_comment_metadata(self, comment_metadata) then
             comment_metadata.id = resp.node_id or resp.id
             comment_metadata.databaseId = resp.id
             comment_metadata.savedBody = resp.body
@@ -1073,6 +1133,9 @@ function OctoBuffer:do_add_pull_request_comment(comment_metadata)
           utils.error "Failed to create thread"
           return
         end
+      else
+        comment_metadata.creating = nil
+        utils.error "Failed to create comment"
       end
     end,
   }
@@ -1188,6 +1251,9 @@ end
 ---Refresh signs after an async save callback completes.
 function OctoBuffer:refresh_signs_after_save()
   self:render_signs()
+  if not self:has_local_changes() then
+    vim.bo[self.bufnr].modified = false
+  end
 
   if config.values.ui.use_statuscolumn then
     require("octo.ui.statuscolumn").redraw(self.bufnr)

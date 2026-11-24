@@ -110,6 +110,7 @@ describe("adding a top-level comment", function()
   local original_octo_load
   local original_get_auth_context
   local startinsert_called
+  local startinsert_reverse_line
   local redraw_count
 
   before_each(function()
@@ -128,9 +129,13 @@ describe("adding a top-level comment", function()
     original_get_current_buffer = utils.get_current_buffer
     original_cmd = vim.cmd
     startinsert_called = false
+    startinsert_reverse_line = nil
     vim.cmd = function(command)
       if command == "startinsert" then
         startinsert_called = true
+      elseif command == "startinsert!" then
+        startinsert_called = true
+        startinsert_reverse_line = vim.api.nvim_win_get_cursor(0)[1]
       elseif command ~= "normal Gk" then
         original_cmd(command)
       end
@@ -148,6 +153,7 @@ describe("adding a top-level comment", function()
       kind = "issue",
       node = make_issue { make_comment("old-id", "oldest activity"), make_comment("new-id", "newest activity") },
     }
+    _G.octo_buffers[bufnr] = buffer
     buffer:render_issue()
     vim.api.nvim_set_current_buf(bufnr)
     utils.get_current_buffer = function()
@@ -665,12 +671,15 @@ describe("adding a top-level comment", function()
       vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, old_comment.extmark, { details = true })
     )
     vim.api.nvim_buf_set_lines(bufnr, old_start_row, old_start_row + 1, false, { "edited oldest activity" })
+    buffer:update_metadata()
+    assert.are.equal("shell draft", draft.body)
+    assert.are.equal("edited oldest activity", old_comment.body)
 
     buffer:save()
+    assert.is_true(buffer.save_waiting_for_complete)
     assert.are.equal(0, #requests)
     assert.is_function(phase_two_callback)
     phase_two_callback(complete)
-
     assert.are.equal("complete", buffer.node._loadState)
     assert.are.equal(2, #requests)
     local add_request
@@ -752,6 +761,578 @@ describe("adding a top-level comment", function()
     assert.are.equal("old-id", current_comment_id())
     navigation.prev_comment()
     assert.are.equal("new-id", current_comment_id())
+  end)
+
+  it("deletes the saved comment at its live extmark after a newer draft is inserted", function()
+    local gh = require "octo.gh"
+    local delete_request
+    gh.api.graphql = function(request)
+      delete_request = request
+    end
+    vim.fn.confirm = function()
+      return 1
+    end
+
+    local saved_comment
+    for _, metadata in ipairs(buffer.commentsMetadata) do
+      if metadata.id == "new-id" then
+        saved_comment = metadata
+      end
+    end
+    assert.is_not_nil(saved_comment)
+    local saved_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, saved_comment.extmark, { details = true })
+    )
+    vim.api.nvim_win_set_cursor(0, { saved_start + 1, 0 })
+    require("octo.commands").delete_comment()
+    assert.is_not_nil(delete_request)
+
+    require("octo.commands").add_pr_issue_or_review_thread_comment()
+    local draft
+    for _, metadata in ipairs(buffer.commentsMetadata) do
+      if metadata.id == -1 then
+        draft = metadata
+      end
+    end
+    assert.is_not_nil(draft)
+    local draft_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, draft.extmark, { details = true })
+    )
+    vim.api.nvim_buf_set_lines(bufnr, draft_start, draft_start + 1, false, { "live draft" })
+
+    delete_request.opts.cb(vim.json.encode {}, nil)
+
+    buffer:update_metadata()
+    assert.are.equal("live draft", draft.body)
+    assert.is_true(draft.dirty)
+    assert.are.equal(-1, draft.id)
+    assert.is_true(
+      table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\\n"):find("live draft", 1, true) ~= nil
+    )
+    assert.is_nil(buffer:get_reaction_metadata "new-id")
+  end)
+
+  it("keeps the timeline anchor after body reactions are added and removed", function()
+    local groups = {
+      { content = "THUMBS_UP", viewerHasReacted = false, users = { totalCount = 0 } },
+    }
+    buffer.node.reactionGroups = groups
+    buffer.commentsMetadata = {}
+    buffer.threadsMetadata = {}
+    buffer:render_issue()
+    local gh = require "octo.gh"
+    local requests = {}
+    gh.api.graphql = function(request)
+      requests[#requests + 1] = request
+    end
+    local body_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(
+        bufnr,
+        constants.OCTO_COMMENT_NS,
+        buffer.bodyMetadata.extmark,
+        { details = true }
+      )
+    )
+    vim.api.nvim_win_set_cursor(0, { body_start + 1, 0 })
+    local before_reaction_line = buffer:get_timeline_start_line()
+    require("octo.commands").reaction_action "THUMBS_UP"
+    local added_groups = {
+      { content = "THUMBS_UP", viewerHasReacted = true, users = { totalCount = 1 } },
+    }
+    requests[1].opts.cb(
+      vim.json.encode { data = { addReaction = { subject = { reactionGroups = added_groups } } } },
+      nil
+    )
+    assert.are.equal(before_reaction_line + 2, buffer:get_timeline_start_line())
+
+    require("octo.commands").add_pr_issue_or_review_thread_comment()
+    local draft
+    for _, metadata in ipairs(buffer.commentsMetadata) do
+      if metadata.id == -1 then
+        draft = metadata
+      end
+    end
+    assert.is_not_nil(draft)
+    local draft_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, draft.extmark, { details = true })
+    )
+    vim.api.nvim_buf_set_lines(bufnr, draft_start, draft_start + 1, false, { "surviving draft" })
+
+    body_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(
+        bufnr,
+        constants.OCTO_COMMENT_NS,
+        buffer.bodyMetadata.extmark,
+        { details = true }
+      )
+    )
+    vim.api.nvim_win_set_cursor(0, { body_start + 1, 0 })
+    require("octo.commands").reaction_action "THUMBS_UP"
+    local removed_groups = {
+      { content = "THUMBS_UP", viewerHasReacted = false, users = { totalCount = 0 } },
+    }
+    requests[2].opts.cb(
+      vim.json.encode { data = { removeReaction = { subject = { reactionGroups = removed_groups } } } },
+      nil
+    )
+    buffer:update_metadata()
+    assert.is_nil(buffer.bodyMetadata.reactionLine)
+    assert.are.equal("surviving draft", draft.body)
+    assert.is_true(
+      table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\\n"):find("surviving draft", 1, true) ~= nil
+    )
+  end)
+
+  it("coalesces writes while one new comment create is in flight", function()
+    local gh = require "octo.gh"
+    local requests = {}
+    gh.api.graphql = function(request)
+      requests[#requests + 1] = request
+    end
+    require("octo.commands").add_pr_issue_or_review_thread_comment()
+    local draft
+    for _, metadata in ipairs(buffer.commentsMetadata) do
+      if metadata.id == -1 then
+        draft = metadata
+      end
+    end
+    local draft_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, draft.extmark, { details = true })
+    )
+    vim.api.nvim_buf_set_lines(bufnr, draft_start, draft_start + 1, false, { "first body" })
+
+    buffer:save()
+    buffer:save()
+    assert.are.equal(1, #requests)
+
+    vim.api.nvim_buf_set_lines(bufnr, draft_start, draft_start + 1, false, { "edited while creating" })
+    buffer:save()
+    assert.are.equal(1, #requests)
+    requests[1].opts.cb(
+      vim.json.encode {
+        data = { addComment = { commentEdge = { node = { id = "created-once", body = "first body" } } } },
+      },
+      nil
+    )
+
+    assert.are.equal("created-once", draft.id)
+    assert.are.equal("first body", draft.savedBody)
+    assert.are.equal("edited while creating", draft.body)
+    assert.is_true(draft.dirty)
+    buffer:save()
+    assert.are.equal(2, #requests)
+    assert.is_true(requests[2].f.query:find("created-once", 1, true) ~= nil)
+    assert.is_true(requests[2].f.query:find("edited while creating", 1, true) ~= nil)
+  end)
+
+  it("coalesces deferred writes made while phase two is pending", function()
+    local gh = require "octo.gh"
+    local requests = {}
+    gh.api.graphql = function(request)
+      requests[#requests + 1] = request
+    end
+    buffer.node._loadState = "shell"
+    require("octo.commands").add_pr_issue_or_review_thread_comment()
+    local draft
+    for _, metadata in ipairs(buffer.commentsMetadata) do
+      if metadata.id == -1 then
+        draft = metadata
+      end
+    end
+    local draft_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, draft.extmark, { details = true })
+    )
+    vim.api.nvim_buf_set_lines(bufnr, draft_start, draft_start + 1, false, { "deferred draft" })
+
+    buffer:save()
+    buffer:save()
+    local complete = make_issue {
+      make_comment("old-id", "oldest activity"),
+      make_comment("new-id", "newest activity"),
+    }
+    complete.id = "complete-issue-id"
+    complete._loadState = "complete"
+    buffer:update_node(complete)
+
+    assert.are.equal(1, #requests)
+    assert.is_true(requests[1].f.query:find("complete-issue-id", 1, true) ~= nil)
+  end)
+
+  it("reports a later save after phase two terminates instead of leaving it queued", function()
+    local errors = {}
+    utils.error = function(message)
+      errors[#errors + 1] = message
+    end
+    buffer.node._loadState = "shell"
+    buffer:save()
+    buffer:fail_completion_waiters "phase two failed"
+    buffer:save()
+
+    assert.are.equal(2, #errors)
+    assert.is_true(errors[1]:find("phase two failed", 1, true) ~= nil)
+    assert.is_true(errors[2]:find("phase two failed", 1, true) ~= nil)
+  end)
+
+  it("clears modified after a successful save when both marker columns are disabled", function()
+    config.values.ui.use_statuscolumn = false
+    config.values.ui.use_signcolumn = false
+    local gh = require "octo.gh"
+    local request
+    gh.api.graphql = function(value)
+      request = value
+    end
+    local comment
+    for _, metadata in ipairs(buffer.commentsMetadata) do
+      if metadata.id == "new-id" then
+        comment = metadata
+      end
+    end
+    local comment_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, comment.extmark, { details = true })
+    )
+    vim.api.nvim_buf_set_lines(bufnr, comment_start, comment_start + 1, false, { "edited with no markers" })
+    buffer:save()
+    request.opts.cb(
+      vim.json.encode {
+        data = {
+          updateIssueComment = { issueComment = { id = "new-id", body = "edited with no markers" } },
+        },
+      },
+      nil
+    )
+    assert.is_false(vim.bo[bufnr].modified)
+  end)
+
+  it("places a quoted reply after every line of a long source comment", function()
+    local quoted_body = table.concat({
+      "quote one",
+      "quote two",
+      "quote three",
+      "quote four",
+      "quote five",
+      "quote six",
+      "quote seven",
+      "quote eight",
+    }, "\n")
+    local OctoBuffer = require("octo.model.octo-buffer").OctoBuffer
+    buffer = OctoBuffer:new {
+      bufnr = bufnr,
+      number = 17,
+      repo = "owner/repo",
+      kind = "issue",
+      node = make_issue { make_comment("long-id", quoted_body) },
+    }
+    buffer:render_issue()
+    local source_comment = buffer.commentsMetadata[1]
+    local source_body_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, source_comment.extmark, { details = true })
+    )
+    vim.api.nvim_win_set_cursor(0, { source_body_start + 1, 0 })
+
+    require("octo.commands").add_pr_issue_or_review_thread_comment_reply()
+
+    assert.is_true(vim.wait(1000, function()
+      return startinsert_reverse_line ~= nil
+    end))
+    local quote_eight_line
+    for index, line in ipairs(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)) do
+      if line == "> quote eight" then
+        quote_eight_line = index
+      end
+    end
+    assert.are.equal(quote_eight_line, startinsert_reverse_line)
+  end)
+
+  it("replies to the top-level parent after a discussion reply is saved", function()
+    local OctoBuffer = require("octo.model.octo-buffer").OctoBuffer
+    buffer = OctoBuffer:new {
+      bufnr = bufnr,
+      number = 8,
+      repo = "owner/repo",
+      kind = "discussion",
+      node = make_discussion { make_discussion_comment("parent-id", "discussion parent") },
+    }
+    _G.octo_buffers[bufnr] = buffer
+    buffer:render_discussion()
+    local parent = buffer.commentsMetadata[1]
+    local parent_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, parent.extmark, { details = true })
+    )
+    vim.api.nvim_win_set_cursor(0, { parent_start + 1, 0 })
+    vim.fn.confirm = function()
+      return 1
+    end
+    require("octo.commands").add_pr_issue_or_review_thread_comment()
+
+    local child
+    for _, metadata in ipairs(buffer.commentsMetadata) do
+      if metadata.id == -1 and metadata.replyTo == "parent-id" then
+        child = metadata
+      end
+    end
+    assert.is_not_nil(child)
+    local child_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, child.extmark, { details = true })
+    )
+    vim.api.nvim_buf_set_lines(bufnr, child_start, child_start + 1, false, { "saved child" })
+
+    local gh = require "octo.gh"
+    local requests = {}
+    gh.api.graphql = function(request)
+      requests[#requests + 1] = request
+    end
+    buffer:save()
+    assert.are.equal(1, #requests)
+    requests[1].opts.cb(vim.json.encode { id = "saved-child-id", body = "saved child" }, nil)
+    assert.are.same({ id = "parent-id" }, child.replyTo)
+
+    local saved_child_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, child.extmark, { details = true })
+    )
+    vim.api.nvim_win_set_cursor(0, { saved_child_start + 1, 0 })
+    require("octo.commands").add_pr_issue_or_review_thread_comment()
+    local second_reply
+    for _, metadata in ipairs(buffer.commentsMetadata) do
+      if metadata.id == -1 and metadata ~= child then
+        second_reply = metadata
+      end
+    end
+    assert.is_not_nil(second_reply)
+    assert.are.equal("parent-id", second_reply.replyTo)
+  end)
+
+  it("discards an unsaved draft and reloads the server view with :e!", function()
+    vim.api.nvim_buf_set_name(bufnr, "octo://github.com/owner/repo/issue/17")
+    local gh = require "octo.gh"
+    gh.get_auth_context = function(hostname, callback)
+      callback { hostname = hostname or "github.com", token = "fake", fingerprint = "test", env = {} }
+    end
+    local octo = require "octo"
+    local reload_callback
+    octo.load = function(_, _, _, _, callback)
+      reload_callback = callback
+    end
+
+    require("octo.commands").add_pr_issue_or_review_thread_comment()
+    local draft
+    for _, metadata in ipairs(buffer.commentsMetadata) do
+      if metadata.id == -1 then
+        draft = metadata
+      end
+    end
+    local draft_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, draft.extmark, { details = true })
+    )
+    vim.api.nvim_buf_set_lines(bufnr, draft_start, draft_start + 1, false, { "discard me" })
+
+    vim.cmd "edit!"
+    assert.is_function(reload_callback)
+    local server_issue = make_issue { make_comment("server-id", "server view") }
+    server_issue._loadState = "complete"
+    reload_callback(server_issue)
+
+    local loaded_buffer = _G.octo_buffers[bufnr]
+    assert.is_not_nil(loaded_buffer)
+    assert.are.equal("complete", loaded_buffer.node._loadState)
+    for _, metadata in ipairs(loaded_buffer.commentsMetadata) do
+      assert.are_not.equal(-1, metadata.id)
+    end
+    local lines = table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\\n")
+    assert.is_true(lines:find("server view", 1, true) ~= nil)
+    assert.is_nil(lines:find("discard me", 1, true))
+  end)
+
+  it("reloads after phase two when the final local draft is discarded", function()
+    local gh = require "octo.gh"
+    gh.get_auth_context = function(hostname, callback)
+      callback { hostname = hostname or "github.com", token = "fake", fingerprint = "test", env = {} }
+    end
+    local octo = require "octo"
+    local load_count = 0
+    local phase_two_callback
+    local fresh = make_issue { make_comment("remote-id", "remote activity") }
+    fresh._loadState = "complete"
+    octo.load = function(_, _, _, _, callback)
+      load_count = load_count + 1
+      if load_count == 1 then
+        phase_two_callback = callback
+      else
+        callback(fresh)
+      end
+    end
+    buffer.node._loadState = "shell"
+    buffer.commentsMetadata = {}
+    buffer.threadsMetadata = {}
+    buffer:render_issue()
+    require("octo.commands").add_pr_issue_or_review_thread_comment()
+    local draft
+    for _, metadata in ipairs(buffer.commentsMetadata) do
+      if metadata.id == -1 then
+        draft = metadata
+      end
+    end
+    local draft_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, draft.extmark, { details = true })
+    )
+    vim.api.nvim_buf_set_lines(bufnr, draft_start, draft_start + 1, false, { "discarded phase-two draft" })
+
+    vim.api.nvim_buf_set_name(bufnr, "octo://github.com/owner/repo/issue/17")
+    octo.load_buffer {
+      bufnr = bufnr,
+      auth_context_resolved = true,
+      auth_context = { hostname = "github.com", token = "fake", fingerprint = "test", env = {} },
+    }
+    buffer:save()
+    phase_two_callback(make_issue { make_comment("remote-id", "remote activity") })
+    assert.is_true(buffer.reload_after_save)
+    vim.fn.confirm = function()
+      return 1
+    end
+    local live_draft_start = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, draft.extmark, { details = true })
+    )
+    vim.api.nvim_win_set_cursor(0, { live_draft_start + 1, 0 })
+    require("octo.commands").delete_comment()
+
+    assert.is_true(vim.wait(1000, function()
+      return load_count == 2 and _G.octo_buffers[bufnr] ~= buffer
+    end))
+    local lines = table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\\n")
+    assert.is_true(lines:find("remote activity", 1, true) ~= nil)
+    assert.is_nil(lines:find("discarded phase-two draft", 1, true))
+  end)
+
+  it("keeps the maximum live thread end when pending replies finish out of order", function()
+    local OctoBuffer = require("octo.model.octo-buffer").OctoBuffer
+    local CommentMetadata = require("octo.model.comment-metadata").CommentMetadata
+    local ThreadMetadata = require("octo.model.thread-metadata").ThreadMetadata
+    buffer = OctoBuffer:new {
+      bufnr = bufnr,
+      repo = "owner/repo",
+      kind = "reviewthread",
+      node = {},
+    }
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, {
+      "thread header",
+      "root body",
+      "",
+      "lower reply",
+      "",
+      "upper reply",
+      "",
+      "thread tail",
+    })
+    local function comment_metadata(id, body, row)
+      local extmark =
+        vim.api.nvim_buf_set_extmark(bufnr, constants.OCTO_COMMENT_NS, row - 1, 0, { end_row = row + 2, end_col = 0 })
+      return CommentMetadata:new {
+        author = "author",
+        id = id,
+        databaseId = 0,
+        savedBody = id == -1 and "" or body,
+        body = body,
+        dirty = id == -1,
+        extmark = extmark,
+        viewerCanUpdate = true,
+        viewerCanDelete = true,
+        viewerDidAuthor = true,
+        kind = "PullRequestReviewComment",
+        reactionGroups = {},
+        replyTo = id == "root-id" and "" or "root-id",
+        reviewId = "review-id",
+      }
+    end
+    local root = comment_metadata("root-id", "root body", 1)
+    local lower = comment_metadata(-1, "lower reply", 3)
+    local upper = comment_metadata(-1, "upper reply", 5)
+    buffer.commentsMetadata = { root, lower, upper }
+    local thread_mark_id = vim.api.nvim_buf_set_extmark(bufnr, constants.OCTO_THREAD_NS, 0, 0, {
+      end_row = 7,
+      end_col = 0,
+    })
+    buffer.threadsMetadata = {
+      [tostring(thread_mark_id)] = ThreadMetadata:new {
+        threadId = "thread-id",
+        replyTo = "root-id",
+        reviewId = "review-id",
+        path = "file.lua",
+        line = 1,
+      },
+    }
+    buffer.ready = true
+    local gh = require "octo.gh"
+    local requests = {}
+    gh.api.graphql = function(request)
+      requests[#requests + 1] = request
+    end
+    buffer:update_metadata()
+    assert.are.equal("lower reply", lower.body)
+    assert.are.equal("upper reply", upper.body)
+    buffer:do_add_thread_comment(upper)
+    buffer:do_add_thread_comment(lower)
+    assert.are.equal(2, #requests)
+
+    local function deliver(request, id, body)
+      request.opts.cb(
+        vim.json.encode {
+          data = {
+            addPullRequestReviewComment = {
+              comment = {
+                id = id,
+                body = body,
+                pullRequest = {
+                  reviewThreads = {
+                    nodes = {
+                      {
+                        id = "thread-id",
+                        comments = { nodes = { { id = id, body = body } } },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        nil
+      )
+    end
+    local lower_request
+    local upper_request
+    for _, request in ipairs(requests) do
+      if request.f.query:find("upper reply", 1, true) then
+        upper_request = request
+      else
+        lower_request = request
+      end
+    end
+    deliver(upper_request, "upper-id", "upper reply")
+    deliver(lower_request, "lower-id", "lower reply")
+
+    local lower_line = utils.get_extmark_region(
+      bufnr,
+      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, lower.extmark, { details = true })
+    ) + 1
+    local thread = buffer:get_thread_at_line(lower_line)
+    assert.is_not_nil(thread)
+    assert.are.equal("thread-id", thread.threadId)
+    assert.is_false(lower.dirty)
+    assert.is_false(upper.dirty)
   end)
 
   it("keeps appending at the bottom with oldest_first", function()

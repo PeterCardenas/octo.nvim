@@ -7,6 +7,7 @@ local M = {}
 ---@field savedBody string
 ---@field body string
 ---@field dirty boolean
+---@field creating? boolean
 ---@field extmark? integer
 ---@field startLine? integer
 ---@field endLine? integer

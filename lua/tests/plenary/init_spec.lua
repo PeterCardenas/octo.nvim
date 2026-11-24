@@ -352,6 +352,31 @@ describe("Octo module:", function()
     assert.are.same({ databaseId = 3185672857 }, received)
   end)
 
+  it("reports a clear setup error before issuing queries from a premature URI load", function()
+    local queries = require "octo.gh.queries"
+    local utils = require "octo.utils"
+    local previous_setup_state = queries.is_setup
+    local previous_error = utils.error
+    local errors = {}
+    queries.is_setup = false
+    utils.error = function(message)
+      errors[#errors + 1] = message
+    end
+    local bufnr = create_named_buffer "octo://owner/repo/issue/17"
+    local load_started = false
+    octo.load = function()
+      load_started = true
+    end
+
+    octo.load_buffer { bufnr = bufnr }
+
+    queries.is_setup = previous_setup_state
+    utils.error = previous_error
+    assert.is_false(load_started)
+    assert.are.equal(1, #errors)
+    assert.is_true(errors[1]:find("not initialized", 1, true) ~= nil)
+  end)
+
   it("normalizes numeric resource IDs at the buffer loader boundary", function()
     local bufnr = create_named_buffer "octo://owner/repo/pull/17"
     local requested_id

@@ -1,7 +1,7 @@
 local fragments = require "octo.gh.fragments"
 local config = require "octo.config"
 
-local M = {}
+local M = { is_setup = false }
 
 ---@class octo.PageInfo
 ---@field endCursor string
@@ -2201,6 +2201,7 @@ query($id: ID!) {
   }
 }
 ]]
+  M.is_setup = true
 end
 
 return M

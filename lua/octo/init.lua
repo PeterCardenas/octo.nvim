@@ -163,6 +163,7 @@ end
 ---@field on_cached? fun()
 ---@field on_reload? fun()
 ---@field on_error? fun()
+---@field discard_local_changes? boolean
 
 ---@param octo_buffer OctoBuffer
 ---@param live_complete? boolean
@@ -221,6 +222,10 @@ vim.api.nvim_create_autocmd("BufWinEnter", {
 ---@return nil
 function M.load_buffer(opts)
   opts = opts or {}
+  if not queries.is_setup then
+    utils.error "Octo.nvim is not initialized; call require('octo').setup() before opening an octo:// buffer"
+    return
+  end
   local bufnr = opts.bufnr or vim.api.nvim_get_current_buf()
   local bufname = vim.fn.bufname(bufnr)
   local buffer_info = uri.parse(bufname)
@@ -407,6 +412,9 @@ function M.load_buffer(opts)
   end
 
   local function has_local_changes()
+    if opts.discard_local_changes then
+      return false
+    end
     if vim.bo[bufnr].modified then
       return true
     end
