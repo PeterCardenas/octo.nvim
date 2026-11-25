@@ -283,6 +283,36 @@ describe("GitHub HTTP transport", function()
     end))
   end)
 
+  it("matches gh final-newline handling for raw diff responses", function()
+    for index, suffix in ipairs { "\n", "\n\n" } do
+      local diff = "diff --git a/file b/file\n@@ -1 +1 @@\n-old\n+new" .. suffix
+      local expected_diff = diff:sub(1, -2)
+      local received
+      gh.api.get {
+        "/repos/octo/repo/pulls/7",
+        opts = {
+          hostname = "github.com",
+          headers = { "Accept: application/vnd.github.v3.diff" },
+          auth_context = { hostname = "github.com", token = "", env = {} },
+          cb = function(output, stderr, status)
+            assert.are.same(0, status)
+            received = output
+          end,
+        },
+      }
+
+      assert.are.same("curl", calls[index].argv[1])
+      assert.is_true(calls[index].opts.stdin:find('header = "Accept: application/vnd.github.v3.diff"', 1, true) ~= nil)
+      assert.is_nil(calls[index].opts.stdin:find("application/vnd.github.v3+json", 1, true))
+      complete_system(index, { code = 0, stdout = diff, stderr = "" })
+      assert.is_true(vim.wait(100, function()
+        return received ~= nil
+      end))
+
+      assert.are.same(expected_diff, received)
+    end
+  end)
+
   it("keeps mutations and unlisted GraphQL reads out of the curl transport", function()
     make_fallback_command()
     local completed = 0

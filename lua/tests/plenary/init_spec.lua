@@ -1338,10 +1338,12 @@ describe("Octo module:", function()
     assert.are.same(1, #warnings)
   end)
 
-  it("establishes the PR fingerprint before requesting its diff", function()
+  it("starts the PR fingerprint and diff together, then verifies the revision", function()
     local requests = {}
     local diff_request
-    local fingerprint_request
+    local fingerprint_requests = {}
+    local painted = {}
+    local settled
     gh.api.get = function(opts)
       requests[#requests + 1] = "diff"
       diff_request = opts
@@ -1349,25 +1351,104 @@ describe("Octo module:", function()
     end
     gh.api.graphql = function(opts)
       requests[#requests + 1] = "fingerprint"
-      fingerprint_request = opts
+      fingerprint_requests[#fingerprint_requests + 1] = opts
       assert.is_string(opts.query)
       assert.matches("baseRefOid", opts.query)
     end
 
-    octo.load_pull_diff("owner/repo", 7, nil, function() end)
+    octo.load_pull_diff(
+      "owner/repo",
+      7,
+      nil,
+      function(obj)
+        painted[#painted + 1] = obj
+      end,
+      nil,
+      nil,
+      function(obj, verified)
+        settled = { obj = obj, verified = verified }
+      end
+    )
 
-    assert.are.same({ "fingerprint" }, requests)
-    fingerprint_request.opts.cb(
+    assert.are.same({ "fingerprint", "diff" }, requests)
+    assert.is_table(diff_request)
+    diff_request.opts.cb("diff data", nil, 0)
+    assert.are.same({ "fingerprint", "diff" }, requests)
+    assert.are.same(0, #painted)
+    fingerprint_requests[1].opts.cb(
+      vim.json.encode {
+        data = {
+          repository = {
+            pullRequest = {
+              title = "Pull diff title",
+              updatedAt = "2026-07-02T00:00:00Z",
+              baseRefOid = "base",
+              headRefOid = "head",
+            },
+          },
+        },
+      },
+      nil,
+      0
+    )
+    assert.are.same(1, #painted)
+    assert.are.same("diff data", painted[1].diff)
+    assert.are.same("Pull diff title", painted[1].title)
+    assert.are.same({ "fingerprint", "diff", "fingerprint" }, requests)
+    fingerprint_requests[2].opts.cb(
       vim.json.encode {
         data = { repository = { pullRequest = { baseRefOid = "base", headRefOid = "head" } } },
       },
       nil,
       0
     )
-    assert.are.same({ "fingerprint", "diff" }, requests)
-    assert.is_table(diff_request)
+
+    assert.are.same("base...head", settled.obj.diffFingerprint)
+    assert.is_true(settled.verified)
+  end)
+
+  it("paints the concurrent diff without caching when its initial fingerprint lookup fails", function()
+    local fingerprint_request
+    local diff_request
+    local warnings = {}
+    local painted
+    local errors = 0
+    local settled
+    notify.info = function(message)
+      warnings[#warnings + 1] = message
+    end
+    gh.api.graphql = function(opts)
+      fingerprint_request = opts
+    end
+    gh.api.get = function(opts)
+      diff_request = opts
+    end
+
+    octo.load_pull_diff(
+      "owner/repo",
+      17,
+      nil,
+      function(obj)
+        painted = obj
+      end,
+      function()
+        errors = errors + 1
+      end,
+      nil,
+      function(obj, verified)
+        settled = { obj = obj, verified = verified }
+      end
+    )
     diff_request.opts.cb("diff data", nil, 0)
-    assert.are.same({ "fingerprint", "diff", "fingerprint" }, requests)
+    assert.is_nil(painted)
+    fingerprint_request.opts.cb("", "fingerprint unavailable", 1)
+
+    assert.are.same("diff data", painted.diff)
+    assert.is_nil(painted.diffFingerprint)
+    assert.are.same(painted, settled.obj)
+    assert.is_false(settled.verified)
+    assert.are.same(0, errors)
+    assert.are.same(1, #warnings)
   end)
 
   it("keeps a painted pull diff visible when revision confirmation fails", function()

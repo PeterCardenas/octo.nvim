@@ -1062,6 +1062,7 @@ function M.load_pull_diff(repo, number, hostname, cb, on_error, auth_context, on
   local attempt = 1
   local fingerprint, updated_at, title = "", nil, nil
   local latest_diff ---@type table?
+  local initial_fingerprint_settled = false
   local settled = false
 
   local function get_diff_fingerprint(pr)
@@ -1106,6 +1107,7 @@ function M.load_pull_diff(repo, number, hostname, cb, on_error, auth_context, on
   end
 
   local request_diff
+  local verify_diff
   local function request_fingerprint(is_retry)
     gh.api.graphql {
       query = queries.pull_diff_fingerprint,
@@ -1116,16 +1118,26 @@ function M.load_pull_diff(repo, number, hostname, cb, on_error, auth_context, on
         auth_context = auth_context,
         cb = gh.create_callback {
           failure = function(stderr)
+            if settled then
+              return
+            end
             if latest_diff then
+              if not initial_fingerprint_settled then
+                initial_fingerprint_settled = true
+                cb(latest_diff)
+              end
               finish_unverified "Could not confirm the pull request diff revision; showing the latest diff without caching it"
             elseif not is_retry and attempt == 1 then
               fingerprint = ""
-              request_diff()
+              initial_fingerprint_settled = true
             else
               fail_request(stderr)
             end
           end,
           success = function(output)
+            if settled then
+              return
+            end
             local ok, response = pcall(vim.json.decode, output)
             local pr = ok and vim.tbl_get(response, "data", "repository", "pullRequest") or nil
             fingerprint = type(pr) == "table" and get_diff_fingerprint(pr) or ""
@@ -1133,15 +1145,27 @@ function M.load_pull_diff(repo, number, hostname, cb, on_error, auth_context, on
               updated_at = pr.updatedAt
               title = pr.title
             end
-            if fingerprint ~= "" then
-              request_diff()
-            elseif is_retry and attempt < max_attempts then
-              attempt = attempt + 1
-              request_fingerprint(true)
-            elseif is_retry then
-              finish_unverified()
+            if is_retry then
+              if fingerprint ~= "" then
+                request_diff()
+              elseif attempt < max_attempts then
+                attempt = attempt + 1
+                request_fingerprint(true)
+              else
+                finish_unverified()
+              end
             else
-              request_diff()
+              initial_fingerprint_settled = true
+              if latest_diff then
+                latest_diff.title = title
+                latest_diff.updatedAt = updated_at
+                cb(latest_diff)
+                if fingerprint ~= "" then
+                  verify_diff()
+                else
+                  finish(false)
+                end
+              end
             end
           end,
         },
@@ -1149,7 +1173,7 @@ function M.load_pull_diff(repo, number, hostname, cb, on_error, auth_context, on
     }
   end
 
-  local function verify_diff()
+  verify_diff = function()
     gh.api.graphql {
       query = queries.pull_diff_fingerprint,
       F = { owner = owner, name = name, number = tonumber(number) },
@@ -1159,9 +1183,14 @@ function M.load_pull_diff(repo, number, hostname, cb, on_error, auth_context, on
         auth_context = auth_context,
         cb = gh.create_callback {
           failure = function()
-            finish_unverified "Could not confirm the pull request diff revision; showing the latest diff without caching it"
+            if not settled then
+              finish_unverified "Could not confirm the pull request diff revision; showing the latest diff without caching it"
+            end
           end,
           success = function(output)
+            if settled then
+              return
+            end
             local ok, response = pcall(vim.json.decode, output)
             local pr = ok and vim.tbl_get(response, "data", "repository", "pullRequest") or nil
             local confirmed = type(pr) == "table" and get_diff_fingerprint(pr) or ""
@@ -1201,6 +1230,9 @@ function M.load_pull_diff(repo, number, hostname, cb, on_error, auth_context, on
         hostname = hostname,
         auth_context = auth_context,
         cb = function(diff, stderr, status)
+          if settled then
+            return
+          end
           if status ~= nil and status ~= 0 then
             fail_request(stderr)
             return
@@ -1212,6 +1244,9 @@ function M.load_pull_diff(repo, number, hostname, cb, on_error, auth_context, on
             diff = diff or "",
             updatedAt = updated_at,
           }
+          if not initial_fingerprint_settled then
+            return
+          end
           cb(latest_diff)
           if fingerprint == "" then
             finish(false)
@@ -1224,6 +1259,7 @@ function M.load_pull_diff(repo, number, hostname, cb, on_error, auth_context, on
   end
 
   request_fingerprint(false)
+  request_diff()
 end
 
 ---@param obj table

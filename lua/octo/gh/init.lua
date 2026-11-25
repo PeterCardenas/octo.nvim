@@ -750,6 +750,19 @@ local function is_bad_credentials(output)
   return false
 end
 
+--- gh's line-oriented stdout removes one final line separator; match that for raw diffs.
+---@param output string
+---@return string
+local function normalize_diff_output(output)
+  if output:sub(-2) == "\r\n" then
+    return output:sub(1, -3)
+  end
+  if output:sub(-1) == "\n" then
+    return output:sub(1, -2)
+  end
+  return output
+end
+
 local function request_with_curl(
   hostname,
   url,
@@ -787,7 +800,7 @@ local function request_with_curl(
       table.insert(config_lines, 'header = "Content-Type: application/json"')
       table.insert(config_lines, 'header = "X-Github-Next-Global-ID: 1"')
       table.insert(config_lines, "header = " .. quote_curl_config("Accept: " .. table.concat(headers, ";")))
-    else
+    elseif expects_json then
       table.insert(config_lines, "header = " .. quote_curl_config("Accept: " .. table.concat(headers, ";")))
     end
     for _, header in ipairs(request_headers or {}) do
@@ -1001,15 +1014,21 @@ local function try_rest_direct(method, opts, run_opts, args)
     return false
   end
 
+  local expects_json = true
+  local diff_response = false
   for _, header in ipairs(run_opts.headers or {}) do
-    if
-      header:find("application/vnd.github.v3.diff", 1, true) or header:find("application/vnd.github.v3.raw", 1, true)
-    then
+    if header:find("application/vnd.github.v3.diff", 1, true) then
+      expects_json = false
+      diff_response = true
+    elseif header:find("application/vnd.github.v3.raw", 1, true) then
       return false
     end
   end
 
-  request_with_curl(hostname, url, "GET", nil, run_opts.headers, true, function(output)
+  request_with_curl(hostname, url, "GET", nil, run_opts.headers, expects_json, function(output)
+    if diff_response then
+      output = normalize_diff_output(output)
+    end
     run_opts.cb(output, nil, 0)
   end, function()
     run {
