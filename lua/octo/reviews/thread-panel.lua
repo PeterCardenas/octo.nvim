@@ -65,7 +65,7 @@ function M.show_review_threads(jump_to_buffer)
     review.layout:ensure_layout()
     local alt_win = file:get_alternative_win(split)
     if vim.api.nvim_win_is_valid(alt_win) then
-      local thread_buffer = M.create_thread_buffer(threads_at_cursor, pr.repo, pr.number, split, file.path)
+      local thread_buffer = M.create_thread_buffer(threads_at_cursor, pr.repo, pr.number, split, file.path, pr.hostname)
       if thread_buffer then
         table.insert(file.associated_bufs, thread_buffer.bufnr)
         vim.api.nvim_win_set_buf(alt_win, thread_buffer.bufnr)
@@ -126,8 +126,9 @@ end
 ---@param number integer
 ---@param side string
 ---@param path string
+---@param hostname? string
 ---@return OctoBuffer | nil
-function M.create_thread_buffer(threads, repo, number, side, path)
+function M.create_thread_buffer(threads, repo, number, side, path, hostname)
   local current_review = require("octo.reviews").get_current_review()
   if not current_review then
     return
@@ -137,11 +138,12 @@ function M.create_thread_buffer(threads, repo, number, side, path)
     path = "/" .. path
   end
   local line = threads[1].originalStartLine ~= vim.NIL and threads[1].originalStartLine or threads[1].originalLine
+  local uri = hostname and string.format("octo://%s/%s", hostname, repo) or string.format("octo://%s", repo)
   local bufname
   if threads[1].subjectType == "FILE" then
-    bufname = string.format("octo://%s/review/%s/threads/%s%s:file", repo, current_review.id, side, path)
+    bufname = string.format("%s/review/%s/threads/%s%s:file", uri, current_review.id, side, path)
   else
-    bufname = string.format("octo://%s/review/%s/threads/%s%s:%d", repo, current_review.id, side, path, line)
+    bufname = string.format("%s/review/%s/threads/%s%s:%d", uri, current_review.id, side, path, line)
   end
   local existing_bufnr = vim.fn.bufnr(bufname)
 
@@ -160,6 +162,7 @@ function M.create_thread_buffer(threads, repo, number, side, path)
     bufnr = bufnr,
     number = number,
     repo = repo,
+    hostname = hostname,
   }
   buffer:render_threads(threads)
   buffer:render_signs()

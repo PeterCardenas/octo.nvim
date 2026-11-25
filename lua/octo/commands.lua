@@ -1967,6 +1967,13 @@ function M.delete_comment()
 
             if comment.kind == "PullRequestReviewComment" and originating_review then
               local review = originating_review
+              if
+                tonumber(comment.id) ~= -1
+                and originating_thread_id
+                and type(review.mark_thread_deleted) == "function"
+              then
+                review:mark_thread_deleted(originating_thread_id)
+              end
               local thread_was_deleted = thread_was_locally_deleted and tonumber(comment.id) ~= -1
               local deleted_pending_comment = comment.state == "PENDING"
                 and tostring(comment.reviewId) == tostring(review.id)

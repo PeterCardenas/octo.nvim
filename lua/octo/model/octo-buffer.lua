@@ -1162,73 +1162,271 @@ function OctoBuffer:do_add_thread_comment(comment_metadata)
   end)
 end
 
----Adds a new review comment thread to the current review.
+---@class NewReviewThreadTarget
+---@field review Review
+---@field layout Layout
+---@field file FileEntry
+---@field pull_request PullRequest?
+---@field pull_request_id string?
+---@field pull_request_repo string?
+---@field pull_request_number integer?
+---@field pull_request_hostname string?
+---@field pull_request_base_oid string?
+---@field pull_request_head_oid string?
+---@field review_id string|-1
+---@field review_level ReviewLevel
+---@field path string
+---@field side string
+---@field subject_type octo.SubjectType?
+---@field start_line integer?
+---@field end_line integer?
+---@field is_multiline boolean
+---@field commit_oid string?
+---@field position integer?
+---@field pending_thread ThreadMetadata?
+local function commit_diff_position(file, line, side)
+  if file.status == "A" then
+    return line
+  end
+  if type(file.diffhunks) ~= "table" then
+    return nil, "Diff hunks not found"
+  end
+
+  local ranges
+  if side == "RIGHT" then
+    ranges = file.right_comment_ranges
+  elseif side == "LEFT" then
+    ranges = file.left_comment_ranges
+  else
+    return nil, "Comment side is not available in the selected commit diff"
+  end
+  if type(ranges) ~= "table" then
+    return nil, side == "RIGHT" and "Right comment ranges not found" or "Left comment ranges not found"
+  end
+
+  local diffhunk = ""
+  local idx = 0
+  for index, range in ipairs(ranges) do
+    if range[1] <= line and range[2] >= line then
+      diffhunk = file.diffhunks[index]
+      idx = index
+      break
+    end
+  end
+  if type(diffhunk) ~= "string" then
+    return nil, "Cannot map the comment line to the selected commit diff"
+  end
+
+  local offset = 0
+  for index, hunk in ipairs(file.diffhunks) do
+    if index < idx then
+      offset = offset + #vim.split(hunk, "\n")
+    end
+  end
+  if not vim.startswith(diffhunk, "@@") then
+    diffhunk = "@@ " .. diffhunk
+  end
+
+  local map = utils.generate_line2position_map(diffhunk)
+  local positions = side == "RIGHT" and map.right_side_lines or map.left_side_lines
+  local position = positions[tostring(line)]
+  if type(position) ~= "number" then
+    return nil, "Cannot map the comment line to the selected commit diff"
+  end
+  return position + offset - 1
+end
+
+---@param self OctoBuffer
 ---@param comment_metadata CommentMetadata
+---@param review Review
+---@return NewReviewThreadTarget? target
+---@return string? error
+local function capture_new_review_thread_target(self, comment_metadata, review)
+  local layout = review.layout
+  if not layout or type(layout.get_current_file) ~= "function" then
+    return nil, "No review layout is open"
+  end
+  local file = layout:get_current_file()
+  if not file then
+    return nil, "No file selected"
+  end
+
+  local target = {
+    review = review,
+    layout = layout,
+    file = file,
+    pull_request = review.pull_request,
+    review_id = review.id,
+    review_level = review:get_level(),
+    path = comment_metadata.path or file.path,
+    side = comment_metadata.diffSide,
+    subject_type = comment_metadata.subjectType,
+    start_line = comment_metadata.snippetStartLine,
+    end_line = comment_metadata.snippetEndLine,
+    is_multiline = comment_metadata.snippetStartLine ~= comment_metadata.snippetEndLine,
+    commit_oid = layout.right and layout.right.commit,
+    pending_thread = find_thread_for_comment(self, comment_metadata),
+  }
+  if target.pull_request then
+    target.pull_request_id = target.pull_request.id
+    target.pull_request_repo = target.pull_request.repo
+    target.pull_request_number = target.pull_request.number
+    target.pull_request_hostname = target.pull_request.hostname
+    target.pull_request_base_oid = target.pull_request.base_oid
+    target.pull_request_head_oid = target.pull_request.head_oid
+  end
+
+  if target.review_level == "COMMIT" then
+    local pending_thread = target.pending_thread
+    local line = pending_thread and pending_thread.line
+    target.path = file.path
+    target.side = pending_thread and pending_thread.diffSide or comment_metadata.diffSide
+    if type(line) ~= "number" then
+      return nil, "Cannot find new review thread location"
+    end
+    if type(target.commit_oid) ~= "string" or type(target.path) ~= "string" then
+      return nil, "Commit, path, and comment line are required to create a commit review thread"
+    end
+    local retained_root = pending_thread and utils.is_blank(pending_thread.replyTo)
+    if retained_root and (pending_thread.commitOid ~= target.commit_oid or pending_thread.path ~= target.path) then
+      return nil, "Retained comment location does not match the selected commit diff"
+    end
+    local position, position_error = commit_diff_position(file, line, target.side)
+    if not position then
+      return nil, position_error
+    end
+    target.position = position
+  elseif type(target.path) ~= "string" then
+    return nil, "No review comment path is available"
+  end
+
+  return target
+end
+
+---@param target NewReviewThreadTarget
+---@return boolean
+local function is_new_review_thread_target_valid(target)
+  local review = target.review
+  local layout = target.layout
+  if review.layout ~= layout or layout.closed then
+    return false
+  end
+  if type(layout.is_live) == "function" and not layout:is_live() then
+    return false
+  end
+  if target.pull_request then
+    local pull_request = review.pull_request
+    if
+      pull_request ~= target.pull_request
+      or pull_request.id ~= target.pull_request_id
+      or pull_request.repo ~= target.pull_request_repo
+      or pull_request.number ~= target.pull_request_number
+      or pull_request.hostname ~= target.pull_request_hostname
+      or pull_request.base_oid ~= target.pull_request_base_oid
+      or pull_request.head_oid ~= target.pull_request_head_oid
+    then
+      return false
+    end
+  end
+  if
+    (target.file.path and target.file.path ~= target.path)
+    or (target.commit_oid and (not layout.right or layout.right.commit ~= target.commit_oid))
+  then
+    return false
+  end
+  if type(layout.files) == "table" and #layout.files > 0 then
+    local file_is_live = false
+    for _, file in ipairs(layout.files) do
+      if file == target.file then
+        file_is_live = true
+        break
+      end
+    end
+    if not file_is_live then
+      return false
+    end
+  end
+  return true
+end
+
+---Adds a new review comment thread to the captured review target.
+---@param comment_metadata CommentMetadata
+---@param target? NewReviewThreadTarget
+---@param retried_review_id? boolean
 ---@return nil
-function OctoBuffer:do_add_new_thread(comment_metadata, retried_review_id)
+function OctoBuffer:do_add_new_thread(comment_metadata, target, retried_review_id)
   --TODO: How to create a new thread on a line where there is already one
 
-  local review = require("octo.reviews").get_current_review()
-  if not review then
-    comment_metadata.creating = nil
-    return
+  if not target then
+    -- Capture the review and diff coordinates before pending-review validation can yield.
+    local review = require("octo.reviews").get_current_review()
+    if not review then
+      report_pending_comment_error(self, comment_metadata, "No current review is available for this comment")
+      return
+    end
+    local target_error
+    target, target_error = capture_new_review_thread_target(self, comment_metadata, review)
+    if not target then
+      report_pending_comment_error(self, comment_metadata, target_error or "Cannot capture review comment target")
+      return
+    end
   end
+  local review = target.review
   if
     not retried_review_id
     and (comment_metadata.reviewIdNeedsValidation or review.pending_id_needs_validation or review.id == -1)
   then
     with_pending_review_id(review, comment_metadata, function(review_id)
+      target.review_id = review_id
       comment_metadata.reviewId = review_id
       comment_metadata.reviewIdNeedsValidation = nil
-      self:do_add_new_thread(comment_metadata)
+      self:do_add_new_thread(comment_metadata, target, true)
     end, function(message)
       report_pending_comment_error(self, comment_metadata, message)
     end)
     return
   end
-  if review.id == -1 then
-    comment_metadata.creating = nil
-    utils.error "Please start or resume a review first"
+  if not is_new_review_thread_target_valid(target) then
+    report_pending_comment_error(self, comment_metadata, "The captured review comment target is no longer valid")
     return
   end
-  comment_metadata.reviewId = review.id
-  local layout = review.layout
-  local file = layout:get_current_file()
-  if not file then
-    comment_metadata.creating = nil
-    utils.error "No file selected"
+  if target.review_id == -1 then
+    report_pending_comment_error(self, comment_metadata, "Please start or resume a review first")
     return
   end
-  local review_level = review:get_level()
-  local isMultiline = true
-  if comment_metadata.snippetStartLine == comment_metadata.snippetEndLine then
-    isMultiline = false
+  target.review_id = target.review_id or review.id
+  if type(target.review_id) ~= "string" or target.review_id == "" then
+    report_pending_comment_error(self, comment_metadata, "Please start or resume a review first")
+    return
   end
+  comment_metadata.reviewId = target.review_id
+  local review_level = target.review_level
+  local isMultiline = target.is_multiline
 
   -- create new thread
   if review_level == "PR" then
     ---@type octo.mutations.AddPullRequestReviewThreadInput
     local input
-    if comment_metadata.subjectType == "FILE" then
+    if target.subject_type == "FILE" then
       input = {
-        pullRequestReviewId = comment_metadata.reviewId,
+        pullRequestReviewId = target.review_id,
         body = comment_metadata.body,
-        path = comment_metadata.path,
+        path = target.path,
         subjectType = "FILE",
       }
     else
       input = {
-        pullRequestReviewId = comment_metadata.reviewId,
+        pullRequestReviewId = target.review_id,
         body = comment_metadata.body,
-        path = comment_metadata.path,
-        side = comment_metadata.diffSide,
-        line = comment_metadata.snippetStartLine,
+        path = target.path,
+        side = target.side,
+        line = target.start_line,
         subjectType = "LINE",
       }
 
       if isMultiline then
-        input["startLine"] = comment_metadata.snippetStartLine
-        input["line"] = comment_metadata.snippetEndLine
+        input["startLine"] = target.start_line
+        input["line"] = target.end_line
       end
     end
 
@@ -1278,13 +1476,22 @@ function OctoBuffer:do_add_new_thread(comment_metadata, retried_review_id)
       end,
       settle_thread_mutation,
       function(message)
-        if retried_review_id or not is_missing_review_id_error(message, comment_metadata.reviewId) then
+        if retried_review_id or not is_missing_review_id_error(message, target.review_id) then
           return false
         end
         review.pending_id_needs_validation = true
         with_pending_review_id(review, comment_metadata, function(replacement_id)
+          target.review_id = replacement_id
           comment_metadata.reviewId = replacement_id
-          self:do_add_new_thread(comment_metadata, true)
+          if not is_new_review_thread_target_valid(target) then
+            report_pending_comment_error(
+              self,
+              comment_metadata,
+              "The captured review comment target is no longer valid"
+            )
+            return
+          end
+          self:do_add_new_thread(comment_metadata, target, true)
         end, function(resolve_error)
           report_pending_comment_error(self, comment_metadata, resolve_error)
         end)
@@ -1297,94 +1504,20 @@ function OctoBuffer:do_add_new_thread(comment_metadata, retried_review_id)
       utils.error "Can't create a multiline comment at the commit level"
       return
     else
-      -- Reuse the location only from the draft's own section.
-      local pending_thread = find_thread_for_comment(self, comment_metadata)
-      local line = pending_thread and pending_thread.line ---@type integer?
-      if not line then
-        comment_metadata.creating = nil
-        utils.error "Cannot find new review thread location"
+      local pending_thread = target.pending_thread
+      local commit_oid = target.commit_oid
+      local path = target.path
+      local position = target.position
+      if type(commit_oid) ~= "string" or type(position) ~= "number" then
+        report_pending_comment_error(self, comment_metadata, "Cannot capture the commit review comment location")
         return
-      end
-      local comment_side = pending_thread and pending_thread.diffSide or comment_metadata.diffSide
-      local commit_oid = layout.right.commit
-      local path = file.path
-      local retained_root = pending_thread and utils.is_blank(pending_thread.replyTo)
-      if
-        type(commit_oid) ~= "string"
-        or type(path) ~= "string"
-        or (retained_root and (pending_thread.commitOid ~= commit_oid or pending_thread.path ~= path))
-      then
-        comment_metadata.creating = nil
-        utils.error "Retained comment location does not match the selected commit diff"
-        return
-      end
-
-      -- Commit, path, and position must all describe the selected file diff.
-      local position = line
-      if file.status ~= "A" then
-        -- for non-added files (modified), check we are in a valid comment range
-        local diffhunks = {}
-        local diffhunk = ""
-        local left_comment_ranges, right_comment_ranges = {}, {}
-        diffhunks, left_comment_ranges, right_comment_ranges =
-          file.diffhunks, file.left_comment_ranges, file.right_comment_ranges
-        local comment_ranges ---@type [integer, integer][]
-        if not diffhunks then
-          comment_metadata.creating = nil
-          utils.error "Diff hunks not found"
-          return
-        end
-        if comment_side == "RIGHT" then
-          if not right_comment_ranges then
-            comment_metadata.creating = nil
-            utils.error "Right comment ranges not found"
-            return
-          end
-          comment_ranges = right_comment_ranges
-        elseif comment_side == "LEFT" then
-          if not left_comment_ranges then
-            comment_metadata.creating = nil
-            utils.error "Left comment ranges not found"
-            return
-          end
-          comment_ranges = left_comment_ranges
-        end
-        local idx, offset = 0, 0
-        for i, range in ipairs(comment_ranges) do
-          if range[1] <= line and range[2] >= line then
-            diffhunk = diffhunks[i]
-            idx = i
-            break
-          end
-        end
-        for i, hunk in ipairs(diffhunks) do
-          if i < idx then
-            offset = offset + #vim.split(hunk, "\n")
-          end
-        end
-        if not vim.startswith(diffhunk, "@@") then
-          diffhunk = "@@ " .. diffhunk
-        end
-
-        local map = utils.generate_line2position_map(diffhunk)
-        if comment_side == "RIGHT" then
-          position = map.right_side_lines[tostring(line)]
-        elseif comment_side == "LEFT" then
-          position = map.left_side_lines[tostring(line)]
-        end
-        if type(position) ~= "number" then
-          comment_metadata.creating = nil
-          utils.error "Cannot map the comment line to the selected commit diff"
-          return
-        end
-        position = position + offset - 1
       end
 
       local query = graphql(
         "add_pull_request_review_commit_thread_mutation",
         commit_oid,
         comment_metadata.body,
-        comment_metadata.reviewId,
+        target.review_id,
         path,
         position
       )
@@ -1440,13 +1573,22 @@ function OctoBuffer:do_add_new_thread(comment_metadata, retried_review_id)
         end,
         settle_thread_mutation,
         function(message)
-          if retried_review_id or not is_missing_review_id_error(message, comment_metadata.reviewId) then
+          if retried_review_id or not is_missing_review_id_error(message, target.review_id) then
             return false
           end
           review.pending_id_needs_validation = true
           with_pending_review_id(review, comment_metadata, function(replacement_id)
+            target.review_id = replacement_id
             comment_metadata.reviewId = replacement_id
-            self:do_add_new_thread(comment_metadata, true)
+            if not is_new_review_thread_target_valid(target) then
+              report_pending_comment_error(
+                self,
+                comment_metadata,
+                "The captured review comment target is no longer valid"
+              )
+              return
+            end
+            self:do_add_new_thread(comment_metadata, target, true)
           end, function(resolve_error)
             report_pending_comment_error(self, comment_metadata, resolve_error)
           end)

@@ -310,6 +310,58 @@ describe("Reviews module:", function()
     assert.are.same({ "PENDING", "SUBMITTED", "SUBMITTED", "MISSING" }, states)
   end)
 
+  it("coalesces concurrent recovery callbacks onto one replacement review", function()
+    local review = reviews.Review:new {
+      id = "pull-request-id",
+      repo = "owner/repo",
+      owner = "owner",
+      name = "repo",
+      number = 17,
+      base_oid = "base",
+      head_oid = "head",
+    }
+    review.id = "deleted-review"
+    review.layout = { right = { commit = "head" } }
+    review.is_loading_layout = function()
+      return true
+    end
+
+    local status_callback
+    local status_lookups = 0
+    review.retrieve_review_state = function(_, callback)
+      status_lookups = status_lookups + 1
+      status_callback = callback
+    end
+    review.retrieve_pending_state = function(_, callback)
+      callback(nil, {})
+    end
+    local create_callback
+    local replacement_reviews_created = 0
+    review.create = function(_, callback)
+      replacement_reviews_created = replacement_reviews_created + 1
+      create_callback = callback
+    end
+
+    local recovered_ids = {}
+    review:resolve_pending_review(function(review_id)
+      recovered_ids[#recovered_ids + 1] = review_id
+    end, function(message)
+      error(message)
+    end)
+    review:resolve_pending_review(function(review_id)
+      recovered_ids[#recovered_ids + 1] = review_id
+    end, function(message)
+      error(message)
+    end)
+
+    assert.are.equal(1, status_lookups, "both root saves share the in-flight review validation")
+    status_callback "MISSING"
+    assert.are.equal(1, replacement_reviews_created, "both roots share one replacement review create")
+    create_callback { data = { addPullRequestReview = { pullRequestReview = { id = "replacement-review" } } } }
+
+    assert.are.same({ "replacement-review", "replacement-review" }, recovered_ids)
+  end)
+
   it("creates a replacement pending review only when a missing review is saved in its live layout", function()
     local review = reviews.Review:new {
       id = "pull-request-id",
