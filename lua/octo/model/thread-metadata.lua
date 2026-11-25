@@ -7,6 +7,8 @@ local M = {}
 ---@field reviewId string
 ---@field path string
 ---@field line number
+---@field diffSide? string
+---@field commitOid? string
 ---@field bufferStartLine? integer
 ---@field bufferEndLine? integer
 ---@field subjectType? octo.SubjectType
@@ -24,6 +26,8 @@ function ThreadMetadata:new(opts)
     reviewId = opts.reviewId,
     path = opts.path,
     line = opts.line,
+    diffSide = opts.diffSide,
+    commitOid = opts.commitOid,
     subjectType = opts.subjectType,
   }
   setmetatable(this, self)

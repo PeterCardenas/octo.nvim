@@ -58,6 +58,17 @@ query($owner: String!, $name: String!, $number: Int!) {
 }
 ]] .. fragments.reaction_groups .. fragments.review_thread_information .. fragments.review_thread_comment
 
+  M.pending_review_status = [[
+query($reviewId: ID!) {
+  node(id: $reviewId) {
+    ... on PullRequestReview {
+      id
+      state
+    }
+  }
+}
+]]
+
   ---@class octo.ReviewThread : octo.ReviewThreadInformationFragment
   --- @field comments {
   ---   nodes: octo.ReviewThreadCommentFragment[],

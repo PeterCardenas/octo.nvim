@@ -4012,6 +4012,8 @@ function M.write_threads(bufnr, threads)
       reviewId = thread.comments.nodes[1].pullRequestReview.id,
       path = thread.path,
       line = thread.originalStartLine ~= vim.NIL and thread.originalStartLine or thread.originalLine,
+      diffSide = thread.diffSide,
+      commitOid = thread.comments.nodes[1].originalCommit.oid,
       subjectType = thread.subjectType,
     }
   end

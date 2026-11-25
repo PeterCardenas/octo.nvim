@@ -1609,6 +1609,8 @@ function M.delete_comment()
   local target_id = comment.id
   local target_extmark = comment.extmark
   local originating_review = comment.kind == "PullRequestReviewComment" and reviews.get_current_review() or nil
+  local originating_thread = comment.kind == "PullRequestReviewComment" and buffer:get_thread_at_cursor() or nil
+  local originating_thread_id = originating_thread and originating_thread.threadId
   local function remove_comment_from_buffer()
     local current_buffer = _G.octo_buffers and _G.octo_buffers[buffer.bufnr]
     if current_buffer then
@@ -1650,6 +1652,15 @@ function M.delete_comment()
         end
         if comment.kind == "PullRequestReviewComment" and comment.state == "PENDING" and originating_review then
           comment.reviewId = originating_review.id
+          if utils.is_blank(comment.replyTo) and originating_thread_id then
+            for _, thread_metadata in pairs(buffer.threadsMetadata or {}) do
+              if tostring(thread_metadata.threadId) == tostring(originating_thread_id) then
+                thread_metadata.threadId = -1
+                thread_metadata.replyTo = nil
+                thread_metadata.replyToRest = nil
+              end
+            end
+          end
         end
         comment.creating = nil
         comment.updating = nil
@@ -1737,9 +1748,16 @@ function M.delete_comment()
         candidate.extmark,
         { details = true }
       )
-      if mark[1] and mark[1] >= start_row and mark[1] < end_row then
+      if not mark[1] or not mark[3] or type(mark[3].end_row) ~= "number" then
+        return false
+      end
+      if mark[1] >= start_row and mark[1] < end_row then
+        local _, _, live_body = utils.get_extmark_region(buffer.bufnr, mark)
         if
-          candidate.dirty
+          type(live_body) ~= "string"
+          or type(candidate.savedBody) ~= "string"
+          or live_body ~= candidate.savedBody
+          or candidate.dirty
           or candidate.creating
           or candidate.updating
           or candidate.queuedBody
@@ -1850,17 +1868,15 @@ function M.delete_comment()
     return
   end
 
-  local query, threadId
+  local query
   if comment.kind == "IssueComment" then
     query = graphql("delete_issue_comment_mutation", comment.id)
   elseif comment.kind == "PullRequestReviewComment" then
     query = graphql("delete_pull_request_review_comment_mutation", comment.id)
-    local _thread = buffer:get_thread_at_cursor()
-    if not _thread then
+    if not originating_thread_id then
       utils.error "Cannot find review thread for this comment"
       return
     end
-    threadId = _thread.threadId
   elseif comment.kind == "DiscussionComment" then
     query = graphql("delete_discussion_comment_mutation", comment.id)
   elseif comment.kind == "PullRequestReview" then
@@ -1868,6 +1884,68 @@ function M.delete_comment()
     return
   end
 
+  local function is_only_comment_in_thread()
+    if not originating_thread_id then
+      return false
+    end
+    local known_thread = originating_review
+      and originating_review.threads
+      and originating_review.threads[tostring(originating_thread_id)]
+    if known_thread then
+      local known_comments = vim.tbl_get(known_thread, "comments", "nodes")
+      if
+        type(known_comments) ~= "table"
+        or #known_comments ~= 1
+        or tostring(known_comments[1].id) ~= tostring(target_id)
+      then
+        return false
+      end
+    end
+
+    local section_start, section_end
+    for mark_id, metadata in pairs(buffer.threadsMetadata or {}) do
+      if tostring(metadata.threadId) == tostring(originating_thread_id) then
+        local numeric_mark_id = tonumber(mark_id)
+        if numeric_mark_id then
+          local mark = vim.api.nvim_buf_get_extmark_by_id(
+            buffer.bufnr,
+            constants.OCTO_THREAD_NS,
+            numeric_mark_id,
+            { details = true }
+          )
+          if mark[1] and mark[3] and type(mark[3].end_row) == "number" then
+            section_start, section_end = mark[1], mark[3].end_row
+            break
+          end
+        end
+      end
+    end
+    if not section_start or not section_end then
+      return false
+    end
+
+    local comment_count = 0
+    for _, candidate in ipairs(buffer.commentsMetadata or {}) do
+      local mark = vim.api.nvim_buf_get_extmark_by_id(
+        buffer.bufnr,
+        constants.OCTO_COMMENT_NS,
+        candidate.extmark,
+        { details = true }
+      )
+      if not mark[1] then
+        return false
+      end
+      if mark[1] >= section_start and mark[1] < section_end then
+        comment_count = comment_count + 1
+        if candidate.extmark ~= target_extmark or tostring(candidate.id) ~= tostring(target_id) then
+          return false
+        end
+      end
+    end
+    return comment_count == 1
+  end
+
+  local thread_was_locally_deleted = is_only_comment_in_thread()
   local settle_thread_mutation = comment.kind == "PullRequestReviewComment"
       and begin_review_thread_mutation(originating_review)
     or nil
@@ -1877,10 +1955,10 @@ function M.delete_comment()
       cb = gh.create_callback {
         success = function(output)
           local success, err = pcall(function()
-            -- TODO: deleting the last review thread comment, it deletes the whole thread and review
+            -- The mutation's thread list is bounded, so section cleanup uses local comment identity instead.
             -- In issue buffers, we should hide the thread snippet
             local buffer_was_modified = vim.api.nvim_buf_is_valid(buffer.bufnr) and vim.bo[buffer.bufnr].modified
-            local resp = vim.json.decode(output)
+            vim.json.decode(output)
 
             if not remove_comment_from_buffer() then
               return
@@ -1888,50 +1966,31 @@ function M.delete_comment()
 
             if comment.kind == "PullRequestReviewComment" and originating_review then
               local review = originating_review
-              local threads = resp.data.deletePullRequestReviewComment.pullRequestReview.pullRequest.reviewThreads.nodes
-              local thread_was_deleted = true
-              for _, thread in ipairs(threads) do
-                if threadId == thread.id then
-                  thread_was_deleted = false
-                  break
-                end
-              end
+              local thread_was_deleted = thread_was_locally_deleted and tonumber(comment.id) ~= -1
               local deleted_pending_comment = comment.state == "PENDING"
                 and tostring(comment.reviewId) == tostring(review.id)
 
               if deleted_pending_comment then
-                -- Deleting the last pending comment closes its review; start a new review for the remaining threads.
-                local review_was_deleted = true
-                for _, thread in ipairs(threads) do
-                  for _, c in ipairs(thread.comments.nodes) do
-                    if c.state == "PENDING" then
-                      review_was_deleted = false
-                      break
-                    end
-                  end
-                end
-                if review_was_deleted then
-                  review:update_threads(threads)
-                  review.id = -1
-                  review:create(function(resp)
-                    review.id = resp.data.addPullRequestReview.pullRequestReview.id
+                review:retrieve_review_pending(function(is_pending)
+                  if is_pending then
                     if comment.id == -1 and vim.tbl_contains(buffer.commentsMetadata, comment) then
                       comment.reviewId = review.id
                     end
-                    local updated_threads =
-                      resp.data.addPullRequestReview.pullRequestReview.pullRequest.reviewThreads.nodes
-                    review:update_threads(updated_threads)
+                    return
+                  end
+
+                  review.id = -1
+                  review:create(function(response)
+                    review.id = response.data.addPullRequestReview.pullRequestReview.id
+                    if comment.id == -1 and vim.tbl_contains(buffer.commentsMetadata, comment) then
+                      comment.reviewId = review.id
+                    end
                   end)
-                else
-                  review:update_threads(threads)
-                end
-              else
-                -- The thread list belongs to the PR, even when deleting a submitted review comment.
-                review:update_threads(threads)
+                end)
               end
 
               if thread_was_deleted then
-                remove_review_thread_section(threadId)
+                remove_review_thread_section(originating_thread_id)
                 if close_review_thread_buffer(nil, nil, buffer_was_modified) then
                   return
                 end

@@ -1176,6 +1176,8 @@ function M.load_pull_diff(repo, number, hostname, cb, on_error, auth_context, on
     }
   end
 
+  -- The REST diff has no revision identifier, so an A-to-B-to-A change during this request
+  -- can evade these surrounding fingerprints; the next revalidation corrects that rare stale paint.
   verify_diff = function()
     gh.api.graphql {
       query = queries.pull_diff_fingerprint,

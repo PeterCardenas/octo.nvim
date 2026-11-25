@@ -587,6 +587,8 @@ end
 ---@param threads octo.ReviewThread[]
 function OctoBuffer:render_threads(threads)
   self:clear()
+  self.commentsMetadata = {}
+  self.threadsMetadata = {}
   writers.write_threads(self.bufnr, threads)
   vim.bo[self.bufnr].modified = false
   self.ready = true
@@ -1156,15 +1158,25 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
       utils.error "Can't create a multiline comment at the commit level"
       return
     else
-      -- get the line number the comment is on
-      local line ---@type integer
+      -- get the original thread location when recreating a retained root comment
+      local pending_thread ---@type ThreadMetadata?
       for _, thread in
         ipairs(vim.tbl_values(self.threadsMetadata) --[[@as ThreadMetadata[] ]])
       do
-        if thread.threadId == -1 then
-          line = thread.line
+        if tonumber(thread.threadId) == -1 then
+          pending_thread = thread
+          break
         end
       end
+      local line = pending_thread and pending_thread.line ---@type integer?
+      if not line then
+        comment_metadata.creating = nil
+        utils.error "Cannot find new review thread location"
+        return
+      end
+      local comment_side = pending_thread and pending_thread.diffSide or comment_metadata.diffSide
+      local commit_oid = pending_thread and pending_thread.commitOid or layout.right.commit
+      local path = pending_thread and pending_thread.path or comment_metadata.path
 
       -- we need to convert the line number to a diff line number (position)
       local position = line
@@ -1181,14 +1193,14 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
           utils.error "Diff hunks not found"
           return
         end
-        if comment_metadata.diffSide == "RIGHT" then
+        if comment_side == "RIGHT" then
           if not right_comment_ranges then
             comment_metadata.creating = nil
             utils.error "Right comment ranges not found"
             return
           end
           comment_ranges = right_comment_ranges
-        elseif comment_metadata.diffSide == "LEFT" then
+        elseif comment_side == "LEFT" then
           if not left_comment_ranges then
             comment_metadata.creating = nil
             utils.error "Left comment ranges not found"
@@ -1214,9 +1226,9 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
         end
 
         local map = utils.generate_line2position_map(diffhunk)
-        if comment_metadata.diffSide == "RIGHT" then
+        if comment_side == "RIGHT" then
           position = map.right_side_lines[tostring(line)]
-        elseif comment_metadata.diffSide == "LEFT" then
+        elseif comment_side == "LEFT" then
           position = map.left_side_lines[tostring(line)]
         end
         position = position + offset - 1
@@ -1224,10 +1236,10 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
 
       local query = graphql(
         "add_pull_request_review_commit_thread_mutation",
-        layout.right.commit,
+        commit_oid,
         comment_metadata.body,
         comment_metadata.reviewId,
-        comment_metadata.path,
+        path,
         position
       )
       local settle_thread_mutation = begin_review_thread_mutation(review)

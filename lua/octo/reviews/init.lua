@@ -129,6 +129,7 @@ end
 function Review:populate_threads(callback, on_error)
   local all_threads = {} ---@type octo.ReviewThread[]
   local complete_response ---@type octo.queries.ReviewThreads?
+  local first_base_oid, first_head_oid ---@type string?, string?
   local function fail(message)
     if on_error then
       on_error(message)
@@ -154,7 +155,27 @@ function Review:populate_threads(callback, on_error)
           success = function(output)
             local response = vim.json.decode(output)
             local pull_request = vim.tbl_get(response, "data", "repository", "pullRequest")
-            local connection = type(pull_request) == "table" and pull_request.reviewThreads or nil
+            if type(pull_request) ~= "table" then
+              fail "GitHub returned no review threads"
+              return
+            end
+            local base_oid = pull_request.baseRefOid
+            local head_oid = pull_request.headRefOid
+            if
+              type(base_oid) ~= "string"
+              or type(head_oid) ~= "string"
+              or base_oid ~= self.pull_request.base_oid
+              or head_oid ~= self.pull_request.head_oid
+              or (first_base_oid ~= nil and base_oid ~= first_base_oid)
+              or (first_head_oid ~= nil and head_oid ~= first_head_oid)
+            then
+              fail "Pull request revision changed while loading review threads; reopen the review"
+              return
+            end
+            first_base_oid = first_base_oid or base_oid
+            first_head_oid = first_head_oid or head_oid
+
+            local connection = pull_request.reviewThreads
             if type(connection) ~= "table" or type(connection.nodes) ~= "table" then
               fail "GitHub returned no review threads"
               return
@@ -269,6 +290,34 @@ local function get_viewer_pending_review_id(review_nodes)
       return review.id
     end
   end
+end
+
+---Check whether this review ID still identifies a pending review.
+---@param callback fun(is_pending: boolean): nil
+---@param on_error? fun(message: string): nil
+function Review:retrieve_review_pending(callback, on_error)
+  local review_id = self.id
+  gh.api.graphql {
+    query = queries.pending_review_status,
+    F = { reviewId = review_id },
+    opts = {
+      hostname = self.pull_request.hostname,
+      cb = gh.create_callback {
+        failure = function(message)
+          if on_error then
+            on_error(message)
+          else
+            utils.error(message)
+          end
+        end,
+        success = function(output)
+          local response = vim.json.decode(output)
+          local review = vim.tbl_get(response, "data", "node")
+          callback(type(review) == "table" and review.id == review_id and review.state == "PENDING" or false)
+        end,
+      },
+    },
+  }
 end
 
 ---@param callback fun(review_id: string | nil, threads: octo.ReviewThread[]): nil

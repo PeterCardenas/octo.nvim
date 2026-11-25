@@ -206,12 +206,118 @@ describe("Reviews module:", function()
     assert.is_true(request.f.query:find 'commitOID: "captured%-head"' ~= nil)
   end)
 
+  it("rejects review-thread pages returned for different pull request revisions", function()
+    local review = reviews.Review:new {
+      hostname = "github.enterprise.internal",
+      owner = "owner",
+      name = "repo",
+      number = 17,
+      base_oid = "base-a",
+      head_oid = "head-a",
+    }
+    local requests = {}
+    gh.api.graphql = function(request)
+      requests[#requests + 1] = request
+    end
+    local callback_called = false
+    local error_message
+
+    review:populate_threads(function()
+      callback_called = true
+    end, function(message)
+      error_message = message
+    end)
+
+    requests[1].opts.cb(
+      vim.json.encode {
+        data = {
+          repository = {
+            pullRequest = {
+              baseRefOid = "base-a",
+              headRefOid = "head-a",
+              reviewThreads = {
+                nodes = { { id = "thread-a" } },
+                pageInfo = { hasPreviousPage = true, startCursor = "older" },
+              },
+            },
+          },
+        },
+      },
+      nil,
+      0
+    )
+    assert.are.equal(2, #requests)
+
+    requests[2].opts.cb(
+      vim.json.encode {
+        data = {
+          repository = {
+            pullRequest = {
+              baseRefOid = "base-a",
+              headRefOid = "head-b",
+              reviewThreads = {
+                nodes = { { id = "thread-b" } },
+                pageInfo = { hasPreviousPage = false },
+              },
+            },
+          },
+        },
+      },
+      nil,
+      0
+    )
+
+    assert.is_false(callback_called)
+    assert.matches("revision changed", error_message)
+  end)
+
+  it("checks pending-review existence by the authoritative review ID", function()
+    local review = reviews.Review:new {
+      hostname = "github.enterprise.internal",
+      owner = "owner",
+      name = "repo",
+      number = 17,
+      base_oid = "base",
+      head_oid = "head",
+    }
+    review.id = "pending-review-id"
+    local requests = {}
+    gh.api.graphql = function(request)
+      requests[#requests + 1] = request
+    end
+    local results = {}
+
+    review:retrieve_review_pending(function(is_pending)
+      results[#results + 1] = is_pending
+    end)
+    requests[1].opts.cb(vim.json.encode { data = { node = { id = "pending-review-id", state = "PENDING" } } }, nil, 0)
+    review:retrieve_review_pending(function(is_pending)
+      results[#results + 1] = is_pending
+    end)
+    requests[2].opts.cb(vim.json.encode { data = { node = vim.NIL } }, nil, 0)
+
+    assert.are.equal(2, #requests)
+    assert.is_truthy(requests[1].query:find("node(id: $reviewId)", 1, true))
+    assert.are.equal("pending-review-id", requests[1].F.reviewId)
+    assert.are.same({ true, false }, results)
+  end)
+
   it("carries the pull request host through review-thread queries", function()
     local request
     gh.api.graphql = function(opts)
       request = opts
       opts.opts.cb(
-        vim.json.encode { data = { repository = { pullRequest = { reviewThreads = { nodes = {} } } } } },
+        vim.json.encode {
+          data = {
+            repository = {
+              pullRequest = {
+                baseRefOid = "base-a",
+                headRefOid = "head-a",
+                reviewThreads = { nodes = {} },
+              },
+            },
+          },
+        },
         "",
         0
       )
@@ -222,6 +328,8 @@ describe("Reviews module:", function()
         owner = "owner",
         name = "repo",
         number = 17,
+        base_oid = "base-a",
+        head_oid = "head-a",
       },
     }, { __index = reviews.Review })
 
@@ -511,6 +619,8 @@ describe("Reviews module:", function()
       owner = "owner",
       name = "repo",
       number = 1,
+      base_oid = "base",
+      head_oid = "head",
     }
     for index = 1, 102 do
       local thread = vim.deepcopy(make_thread())
@@ -539,6 +649,8 @@ describe("Reviews module:", function()
         data = {
           repository = {
             pullRequest = {
+              baseRefOid = "base",
+              headRefOid = "head",
               reviewThreads = {
                 nodes = latest_threads,
                 pageInfo = { hasPreviousPage = true, hasNextPage = false, startCursor = "oldest-cursor" },
@@ -564,6 +676,8 @@ describe("Reviews module:", function()
         data = {
           repository = {
             pullRequest = {
+              baseRefOid = "base",
+              headRefOid = "head",
               reviewThreads = {
                 nodes = older_threads,
                 pageInfo = { hasPreviousPage = false, hasNextPage = false, startCursor = "oldest" },
