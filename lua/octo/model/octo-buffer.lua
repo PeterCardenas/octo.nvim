@@ -83,10 +83,10 @@ local function validate_created_comment(id, body)
 end
 
 ---@param review Review?
----@return integer?
-local function reserve_review_thread_snapshot(review)
-  if review and type(review.next_thread_snapshot_sequence) == "function" then
-    return review:next_thread_snapshot_sequence()
+---@return fun()?
+local function begin_review_thread_mutation(review)
+  if review and type(review.begin_thread_mutation) == "function" then
+    return review:begin_thread_mutation()
   end
 end
 
@@ -122,13 +122,23 @@ end
 ---@param metadata CommentMetadata
 ---@param submit fun(callback: fun(output: string?, stderr: string?, status: integer?))
 ---@param on_success fun(output: string)
-local function run_comment_mutation(self, metadata, submit, on_success)
+---@param on_settle? fun()
+local function run_comment_mutation(self, metadata, submit, on_success, on_settle)
   local settled = false
-  local function fail(message)
+  local function finish()
     if settled then
       return
     end
     settled = true
+    if on_settle then
+      on_settle()
+    end
+  end
+
+  local function fail(message)
+    if settled then
+      return
+    end
     metadata.creating = nil
     metadata.updating = nil
     metadata.queuedBody = nil
@@ -138,6 +148,7 @@ local function run_comment_mutation(self, metadata, submit, on_success)
         self:refresh_signs_after_save()
       end)
     end
+    finish()
     utils.error(comment_mutation_error(message))
   end
 
@@ -172,7 +183,7 @@ local function run_comment_mutation(self, metadata, submit, on_success)
       fail("GitHub returned an invalid comment response: " .. tostring(err))
       return
     end
-    settled = true
+    finish()
   end
 
   local ok, err = pcall(submit, callback)
@@ -966,7 +977,6 @@ end
 function OctoBuffer:do_add_thread_comment(comment_metadata)
   -- Keep late thread reconciliation on the review that dispatched this mutation.
   local originating_review = require("octo.reviews").get_current_review()
-  local thread_snapshot_sequence = reserve_review_thread_snapshot(originating_review)
   -- create new thread reply
   local query = graphql(
     "add_pull_request_review_comment_mutation",
@@ -974,6 +984,7 @@ function OctoBuffer:do_add_thread_comment(comment_metadata)
     comment_metadata.body,
     comment_metadata.reviewId
   )
+  local settle_thread_mutation = begin_review_thread_mutation(originating_review)
   run_comment_mutation(self, comment_metadata, function(callback)
     gh.api.graphql {
       f = { query = query },
@@ -1002,7 +1013,7 @@ function OctoBuffer:do_add_thread_comment(comment_metadata)
     self:update_metadata()
     local comment_end = comment_metadata.endLine
     if originating_review then
-      originating_review:update_threads(threads, thread_snapshot_sequence)
+      originating_review:update_threads(threads)
     end
     self:refresh_signs_after_save()
 
@@ -1026,7 +1037,7 @@ function OctoBuffer:do_add_thread_comment(comment_metadata)
       -- Keep the last visually inserted reply inside the live thread after callbacks race.
       extend_thread_end(self, mark_id, comment_end)
     end
-  end)
+  end, settle_thread_mutation)
 end
 
 ---Adds a new review comment thread to the current review.
@@ -1048,7 +1059,6 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
     return
   end
   local review_level = review:get_level()
-  local thread_snapshot_sequence = reserve_review_thread_snapshot(review)
   local isMultiline = true
   if comment_metadata.snippetStartLine == comment_metadata.snippetEndLine then
     isMultiline = false
@@ -1081,6 +1091,7 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
       end
     end
 
+    local settle_thread_mutation = begin_review_thread_mutation(review)
     run_comment_mutation(self, comment_metadata, function(callback)
       gh.api.graphql {
         query = mutations.add_pull_request_review_thread,
@@ -1120,13 +1131,13 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
           self:update_metadata()
           local review_threads = resp.thread.pullRequest.reviewThreads.nodes
           if review then
-            review:update_threads(review_threads, thread_snapshot_sequence)
+            review:update_threads(review_threads)
           end
           self:refresh_signs_after_save()
         end
         apply_queued_create_body(self, comment_metadata, review, true)
       end
-    end)
+    end, settle_thread_mutation)
   elseif review_level == "COMMIT" then
     if isMultiline then
       comment_metadata.creating = nil
@@ -1207,6 +1218,7 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
         comment_metadata.path,
         position
       )
+      local settle_thread_mutation = begin_review_thread_mutation(review)
       run_comment_mutation(self, comment_metadata, function(callback)
         gh.api.graphql {
           f = { query = query },
@@ -1250,13 +1262,13 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
           if is_live_comment_metadata(self, comment_metadata) then
             self:update_metadata()
             if review then
-              review:update_threads(threads, thread_snapshot_sequence)
+              review:update_threads(threads)
             end
             self:refresh_signs_after_save()
           end
           apply_queued_create_body(self, comment_metadata, review, true)
         end
-      end)
+      end, settle_thread_mutation)
     end
   end
 end
@@ -1337,7 +1349,6 @@ function OctoBuffer:do_update_comment(comment_metadata, body, originating_review
   end
 
   local submitted_body = body or comment_metadata.body
-  local thread_snapshot_sequence = reserve_review_thread_snapshot(originating_review)
   local update_query ---@type string?
   if comment_metadata.kind == "IssueComment" then
     update_query = graphql("update_issue_comment_mutation", comment_metadata.id, submitted_body)
@@ -1352,6 +1363,9 @@ function OctoBuffer:do_update_comment(comment_metadata, body, originating_review
     return
   end
 
+  local settle_thread_mutation = comment_metadata.kind == "PullRequestReviewComment"
+      and begin_review_thread_mutation(originating_review)
+    or nil
   comment_metadata.updating = true
   run_comment_mutation(self, comment_metadata, function(callback)
     gh.api.graphql {
@@ -1388,7 +1402,7 @@ function OctoBuffer:do_update_comment(comment_metadata, body, originating_review
     if is_live_comment_metadata(self, comment_metadata) then
       self:update_metadata()
       if threads and originating_review then
-        originating_review:update_threads(threads, thread_snapshot_sequence)
+        originating_review:update_threads(threads)
       end
     end
 
@@ -1398,7 +1412,7 @@ function OctoBuffer:do_update_comment(comment_metadata, body, originating_review
     if is_live_comment_metadata(self, comment_metadata) then
       self:refresh_signs_after_save()
     end
-  end)
+  end, settle_thread_mutation)
 end
 
 ---Update the buffer metadata
@@ -1720,10 +1734,11 @@ function OctoBuffer:get_thread_at_line(line)
   for _, mark in ipairs(thread_marks) do
     local thread = self.threadsMetadata[tostring(mark[1])]
     if thread then
-      local startLine = mark[2] - 1
+      local header_row = mark[2]
+      local startLine = header_row - 1
       local endLine = mark[4].end_row
       if startLine <= line and endLine >= line then
-        thread.bufferStartLine = startLine
+        thread.bufferStartLine = header_row
         thread.bufferEndLine = endLine
         return thread
       end

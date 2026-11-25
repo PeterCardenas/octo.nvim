@@ -2679,6 +2679,139 @@ describe("adding a top-level comment", function()
     pcall(vim.api.nvim_buf_delete, original_buf, { force = true })
   end)
 
+  for _, operation in ipairs { { "resolve_thread", true }, { "unresolve_thread", false } } do
+    local command_name = operation[1]
+    local resolved = operation[2]
+
+    it("updates the live header row when " .. command_name .. " targets the second overlapping thread", function()
+      local writers = require "octo.ui.writers"
+      buffer:clear()
+      buffer.commentsMetadata = {}
+      buffer.threadsMetadata = {}
+      buffer.ready = true
+      buffer.kind = "reviewthread"
+      vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "" })
+
+      local function make_review_thread(thread_id, path, comment_id)
+        return {
+          id = thread_id,
+          path = path,
+          diffSide = "RIGHT",
+          subjectType = "LINE",
+          originalLine = 12,
+          originalStartLine = 12,
+          line = 12,
+          startLine = 12,
+          isOutdated = false,
+          isResolved = false,
+          resolvedBy = vim.NIL,
+          isCollapsed = false,
+          comments = {
+            nodes = {
+              {
+                id = comment_id,
+                body = "comment " .. thread_id,
+                diffHunk = "@@ -12,1 +12,1 @@\n-old line\n+new line",
+                createdAt = "2026-01-01T00:00:00Z",
+                lastEditedAt = vim.NIL,
+                author = { login = "author" },
+                viewerDidAuthor = true,
+                viewerCanUpdate = true,
+                viewerCanDelete = true,
+                state = "SUBMITTED",
+                reactionGroups = {},
+                originalCommit = { abbreviatedOid = "abcdef" },
+                pullRequestReview = { id = "submitted-review" },
+                path = path,
+                diffSide = "RIGHT",
+              },
+            },
+          },
+        }
+      end
+
+      local first_thread = make_review_thread("thread-a", "first.lua", "comment-a")
+      local target_thread = make_review_thread("thread-b", "second.lua", "comment-b")
+      writers.write_threads(bufnr, { first_thread, target_thread })
+
+      local function thread_header_rows()
+        local rows = {}
+        for _, mark in
+          ipairs(vim.api.nvim_buf_get_extmarks(bufnr, constants.OCTO_THREAD_HEADER_VT_NS, 0, -1, { details = true }))
+        do
+          local chunks = {}
+          for _, chunk in ipairs(mark[4].virt_text or {}) do
+            chunks[#chunks + 1] = chunk[1]
+          end
+          rows[#rows + 1] = { header = table.concat(chunks), row = mark[2] }
+        end
+        return rows
+      end
+
+      local original_rows = thread_header_rows()
+      local target_row
+      for _, mark in ipairs(original_rows) do
+        if mark.header:find("second.lua", 1, true) then
+          target_row = mark.row
+        end
+      end
+      assert.is_not_nil(target_row)
+      assert.are.equal(2, #original_rows)
+
+      local review = { update_threads = function() end }
+      require("octo.reviews").get_current_review = function()
+        return review
+      end
+      local request
+      require("octo.gh").api.graphql = function(value)
+        request = value
+      end
+
+      for mark_id, metadata in pairs(buffer.threadsMetadata) do
+        if metadata.threadId == "thread-b" then
+          local mark = vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_THREAD_NS, tonumber(mark_id), {})
+          vim.api.nvim_win_set_cursor(0, { mark[1] + 1, 0 })
+        end
+      end
+      require("octo.commands")[command_name]()
+      assert.is_not_nil(request)
+      assert.is_truthy(request.f.query:find("thread-b", 1, true))
+      vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, { "inserted before the response" })
+      target_row = target_row + 1
+
+      local response_thread = vim.deepcopy(target_thread)
+      response_thread.isResolved = resolved
+      request.opts.cb(
+        vim.json.encode {
+          data = {
+            [resolved and "resolveReviewThread" or "unresolveReviewThread"] = {
+              thread = {
+                path = response_thread.path,
+                originalLine = response_thread.originalLine,
+                originalStartLine = response_thread.originalStartLine,
+                isOutdated = false,
+                isResolved = resolved,
+                subjectType = response_thread.subjectType,
+                pullRequest = { reviewThreads = { nodes = { response_thread } } },
+              },
+            },
+          },
+        },
+        nil
+      )
+
+      local updated_rows = thread_header_rows()
+      assert.are.equal(2, #updated_rows)
+      local updated_target_row
+      for _, mark in ipairs(updated_rows) do
+        if mark.header:find("second.lua", 1, true) then
+          updated_target_row = mark.row
+        end
+      end
+      assert.are.equal(target_row, updated_target_row)
+    end)
+  end
+
   it("keeps other overlapping threads and unsaved edits in a shared pane after deleting one thread", function()
     local writers = require "octo.ui.writers"
     buffer:clear()
@@ -2708,7 +2841,7 @@ describe("adding a top-level comment", function()
               id = comment_id,
               databaseId = 99,
               body = body,
-              diffHunk = "@@ -12,1 +12,1 @@\n-old line\n+new line",
+              diffHunk = "@@ -12,1 +12,1 @@\n-old line " .. path .. "\n+new line " .. path,
               createdAt = "2026-01-01T00:00:00Z",
               lastEditedAt = vim.NIL,
               author = { login = "author" },
@@ -2731,6 +2864,22 @@ describe("adding a top-level comment", function()
     local surviving_thread =
       make_review_thread("surviving-thread", "surviving.lua", "surviving-comment", "newest activity")
     writers.write_threads(bufnr, { deleted_thread, surviving_thread })
+    local function diff_snippet_text()
+      local snippets = {}
+      for _, mark in
+        ipairs(vim.api.nvim_buf_get_extmarks(bufnr, constants.OCTO_DIFFHUNK_VT_NS, 0, -1, { details = true }))
+      do
+        local chunks = {}
+        for _, chunk in ipairs(mark[4].virt_text or {}) do
+          chunks[#chunks + 1] = chunk[1]
+        end
+        snippets[#snippets + 1] = table.concat(chunks)
+      end
+      return table.concat(snippets, "\n")
+    end
+    local rendered_snippets = diff_snippet_text()
+    assert.is_truthy(rendered_snippets:find("deleted.lua", 1, true))
+    assert.is_truthy(rendered_snippets:find("surviving.lua", 1, true))
     local function thread_headers()
       local headers = {}
       for _, mark in
@@ -2836,6 +2985,9 @@ describe("adding a top-level comment", function()
     )
     local remaining_lines = table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n")
     assert.is_nil(remaining_lines:find("oldest activity", 1, true))
+    local remaining_snippets = diff_snippet_text()
+    assert.is_nil(remaining_snippets:find("deleted.lua", 1, true))
+    assert.is_truthy(remaining_snippets:find("surviving.lua", 1, true))
     local remaining_headers = thread_headers()
     assert.are.equal(1, #remaining_headers)
     assert.is_truthy(remaining_headers[1]:find("surviving.lua", 1, true))
@@ -2852,125 +3004,315 @@ describe("adding a top-level comment", function()
     pcall(vim.api.nvim_buf_delete, original_buf, { force = true })
   end)
 
-  it("does not resurrect a deleted thread from an older update snapshot", function()
+  local function make_review_thread(thread_id, path, comments)
+    return {
+      id = thread_id,
+      path = path,
+      diffSide = "RIGHT",
+      subjectType = "LINE",
+      originalLine = 12,
+      originalStartLine = 12,
+      line = 12,
+      startLine = 12,
+      startDiffSide = "RIGHT",
+      isOutdated = false,
+      isResolved = false,
+      resolvedBy = vim.NIL,
+      isCollapsed = false,
+      comments = { nodes = comments },
+    }
+  end
+
+  local function make_review_thread_comment(comment_id, body, review_id, reply_to)
+    return {
+      id = comment_id,
+      databaseId = 99,
+      body = body,
+      diffHunk = "@@ -12,1 +12,1 @@\n-old line\n+new line",
+      createdAt = "2026-01-01T00:00:00Z",
+      lastEditedAt = vim.NIL,
+      author = { login = "author" },
+      viewerDidAuthor = true,
+      viewerCanUpdate = true,
+      viewerCanDelete = true,
+      state = "SUBMITTED",
+      reactionGroups = {},
+      originalCommit = { abbreviatedOid = "abcdef" },
+      pullRequestReview = { id = review_id },
+      replyTo = reply_to,
+      path = "review.lua",
+      diffSide = "RIGHT",
+    }
+  end
+
+  local function render_review_threads(threads)
+    local writers = require "octo.ui.writers"
     local Review = require("octo.reviews").Review
-    local review = Review:new { pull_request = {} }
-    local thread_a = { id = "thread-a", subjectType = "LINE", line = 10, diffSide = "RIGHT", isOutdated = false }
-    local thread_b = { id = "thread-b", subjectType = "LINE", line = 11, diffSide = "RIGHT", isOutdated = false }
-    review:update_threads { thread_a, thread_b }
+    buffer:clear()
+    buffer.commentsMetadata = {}
+    buffer.threadsMetadata = {}
+    buffer.ready = true
+    buffer.kind = "reviewthread"
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "" })
+    writers.write_threads(bufnr, threads)
+
+    local review = Review:new {
+      pull_request = { owner = "owner", name = "repo", number = 17, hostname = "github.com" },
+    }
+    review.id = "active-review"
+    review:update_threads(threads)
     require("octo.reviews").get_current_review = function()
       return review
     end
+    return review
+  end
 
-    local comment_a = buffer.commentsMetadata[1]
-    local comment_b = buffer.commentsMetadata[2]
-    comment_a.kind = "PullRequestReviewComment"
-    comment_a.state = "SUBMITTED"
-    comment_a.reviewId = "review-a"
-    comment_b.kind = "PullRequestReviewComment"
-    comment_b.state = "SUBMITTED"
-    comment_b.reviewId = "review-a"
-    local comment_b_mark =
-      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, comment_b.extmark, { details = true })
-    local thread_b_mark = vim.api.nvim_buf_set_extmark(bufnr, constants.OCTO_THREAD_NS, comment_b_mark[1], 0, {
-      end_row = comment_b_mark[3].end_row,
-      end_col = 0,
+  local function get_comment_by_id(comment_id)
+    for _, comment in ipairs(buffer.commentsMetadata) do
+      if comment.id == comment_id then
+        return comment
+      end
+    end
+  end
+
+  it("serializes delete-then-update thread snapshots in either callback order", function()
+    local function assert_callback_order(update_first)
+      local review_id = "active-review"
+      local thread_a = make_review_thread("thread-a", "a.lua", {
+        make_review_thread_comment("comment-a", "root A", review_id),
+      })
+      local thread_b = make_review_thread("thread-b", "b.lua", {
+        make_review_thread_comment("comment-b", "root B", review_id),
+      })
+      local review = render_review_threads { thread_a, thread_b }
+      local comment_a = get_comment_by_id "comment-a"
+      local comment_b = get_comment_by_id "comment-b"
+      comment_a.kind = "PullRequestReviewComment"
+      comment_a.state = "SUBMITTED"
+      comment_a.reviewId = review.id
+      comment_b.kind = "PullRequestReviewComment"
+      comment_b.state = "SUBMITTED"
+      comment_b.reviewId = review.id
+
+      local requests = {}
+      require("octo.gh").api.graphql = function(request)
+        requests[#requests + 1] = request
+      end
+      vim.fn.confirm = function()
+        return 1
+      end
+      local comment_b_mark =
+        vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, comment_b.extmark, { details = true })
+      vim.api.nvim_win_set_cursor(0, { comment_b_mark[1] + 2, 0 })
+      require("octo.commands").delete_comment()
+      local delete_request = requests[1]
+
+      buffer:do_update_comment(comment_a, "updated root A")
+      local update_request = requests[2]
+      assert.is_not_nil(delete_request)
+      assert.is_not_nil(update_request)
+
+      local delete_response = vim.json.encode {
+        data = {
+          deletePullRequestReviewComment = {
+            pullRequestReview = {
+              pullRequest = { reviewThreads = { nodes = { vim.deepcopy(thread_a) } } },
+            },
+          },
+        },
+      }
+      local update_response = vim.json.encode {
+        data = {
+          updatePullRequestReviewComment = {
+            pullRequestReviewComment = {
+              id = comment_a.id,
+              body = "updated root A",
+              pullRequest = { reviewThreads = { nodes = { vim.deepcopy(thread_a), vim.deepcopy(thread_b) } } },
+            },
+          },
+        },
+      }
+      local function deliver_delete()
+        delete_request.opts.cb(delete_response, nil)
+      end
+      local function deliver_update()
+        update_request.opts.cb(update_response, nil)
+      end
+      if update_first then
+        deliver_update()
+        assert.are.equal(2, #requests)
+        deliver_delete()
+      else
+        deliver_delete()
+        assert.are.equal(2, #requests)
+        deliver_update()
+      end
+
+      assert.are.equal(3, #requests)
+      assert.is_not_nil(review.threads["thread-b"])
+      local authoritative_thread = vim.deepcopy(thread_a)
+      authoritative_thread.comments.nodes[1].body = "updated root A"
+      requests[3].opts.cb(
+        vim.json.encode {
+          data = { repository = { pullRequest = { reviewThreads = { nodes = { authoritative_thread } } } } },
+        },
+        nil
+      )
+
+      assert.is_nil(review.threads["thread-b"])
+      assert.are.equal("updated root A", review.threads["thread-a"].comments.nodes[1].body)
+    end
+
+    assert_callback_order(true)
+    assert_callback_order(false)
+  end)
+
+  it("serializes reply-then-root-update snapshots in either callback order", function()
+    local function assert_callback_order(update_first)
+      local thread = make_review_thread("thread-a", "review.lua", {
+        make_review_thread_comment("root-comment", "root body", "active-review"),
+      })
+      local review = render_review_threads { thread }
+      local root_comment = get_comment_by_id "root-comment"
+      root_comment.kind = "PullRequestReviewComment"
+      root_comment.state = "SUBMITTED"
+      root_comment.reviewId = review.id
+
+      local writers = require "octo.ui.writers"
+      writers.write_comment(bufnr, {
+        id = -1,
+        body = "new reply",
+        createdAt = "2026-01-02T00:00:00Z",
+        lastEditedAt = vim.NIL,
+        author = { login = "author" },
+        viewerDidAuthor = true,
+        viewerCanUpdate = true,
+        viewerCanDelete = true,
+        state = "PENDING",
+        reactionGroups = {},
+        replyTo = "root-comment",
+        path = "review.lua",
+        diffSide = "RIGHT",
+        start_line = 12,
+        end_line = 12,
+        pullRequestReview = { id = review.id },
+      }, "PullRequestReviewComment")
+      local reply_comment = buffer.commentsMetadata[#buffer.commentsMetadata]
+
+      local requests = {}
+      require("octo.gh").api.graphql = function(request)
+        requests[#requests + 1] = request
+      end
+      buffer:do_add_thread_comment(reply_comment)
+      local reply_request = requests[1]
+      buffer:do_update_comment(root_comment, "updated root")
+      local update_request = requests[2]
+      assert.is_not_nil(reply_request)
+      assert.is_not_nil(update_request)
+
+      local reply_thread = vim.deepcopy(thread)
+      reply_thread.comments.nodes[1].body = "updated root"
+      reply_thread.comments.nodes[2] =
+        make_review_thread_comment("reply-comment", "new reply", review.id, "root-comment")
+      local reply_response = vim.json.encode {
+        data = {
+          addPullRequestReviewComment = {
+            comment = {
+              id = "reply-comment",
+              body = "new reply",
+              pullRequest = { reviewThreads = { nodes = { reply_thread } } },
+            },
+          },
+        },
+      }
+      local update_response = vim.json.encode {
+        data = {
+          updatePullRequestReviewComment = {
+            pullRequestReviewComment = {
+              id = root_comment.id,
+              body = "updated root",
+              pullRequest = { reviewThreads = { nodes = { vim.deepcopy(thread) } } },
+            },
+          },
+        },
+      }
+      local function deliver_reply()
+        reply_request.opts.cb(reply_response, nil)
+      end
+      local function deliver_update()
+        update_request.opts.cb(update_response, nil)
+      end
+      if update_first then
+        deliver_update()
+        assert.are.equal(2, #requests)
+        deliver_reply()
+      else
+        deliver_reply()
+        assert.are.equal(2, #requests)
+        deliver_update()
+      end
+
+      assert.are.equal(3, #requests)
+      local authoritative_thread = vim.deepcopy(reply_thread)
+      requests[3].opts.cb(
+        vim.json.encode {
+          data = { repository = { pullRequest = { reviewThreads = { nodes = { authoritative_thread } } } } },
+        },
+        nil
+      )
+
+      local comments = review.threads["thread-a"].comments.nodes
+      assert.are.equal("updated root", comments[1].body)
+      assert.are.equal("reply-comment", comments[2].id)
+    end
+
+    assert_callback_order(true)
+    assert_callback_order(false)
+  end)
+
+  it("waits for mutations started during an authoritative thread refresh", function()
+    local Review = require("octo.reviews").Review
+    local review = Review:new {
+      pull_request = { owner = "owner", name = "repo", number = 17, hostname = "github.com" },
+    }
+    local initial_thread = make_review_thread("thread-a", "review.lua", {
+      make_review_thread_comment("root-comment", "initial", "active-review"),
     })
-    buffer.threadsMetadata = { [tostring(thread_b_mark)] = { threadId = "thread-b", replyTo = "root-b" } }
+    initial_thread.revision = 0
+    review:update_threads { initial_thread }
 
     local requests = {}
     require("octo.gh").api.graphql = function(request)
       requests[#requests + 1] = request
     end
-    local body_start = utils.get_extmark_region(
-      bufnr,
-      vim.api.nvim_buf_get_extmark_by_id(bufnr, constants.OCTO_COMMENT_NS, comment_a.extmark, { details = true })
-    )
-    vim.api.nvim_buf_set_lines(bufnr, body_start, body_start + 1, false, { "updated thread A" })
-    buffer:update_metadata()
-    buffer:do_update_comment(comment_a)
+
+    local settle_first_mutation = review:begin_thread_mutation()
+    settle_first_mutation()
     assert.are.equal(1, #requests)
 
-    vim.fn.confirm = function()
-      return 1
-    end
-    vim.api.nvim_win_set_cursor(0, { comment_b_mark[1] + 2, 0 })
-    require("octo.commands").delete_comment()
-    assert.are.equal(2, #requests)
-    requests[2].opts.cb(
-      vim.json.encode {
-        data = {
-          deletePullRequestReviewComment = {
-            pullRequestReview = {
-              pullRequest = {
-                reviewThreads = {
-                  nodes = { thread_a },
-                },
-              },
-            },
-          },
-        },
-      },
-      nil
-    )
-    assert.is_nil(review.threads["thread-b"])
-
+    local settle_second_mutation = review:begin_thread_mutation()
+    local stale_thread = vim.deepcopy(initial_thread)
+    stale_thread.revision = 1
     requests[1].opts.cb(
       vim.json.encode {
-        data = {
-          updatePullRequestReviewComment = {
-            pullRequestReviewComment = {
-              id = comment_a.id,
-              body = "updated thread A",
-              pullRequest = { reviewThreads = { nodes = { thread_a, thread_b } } },
-            },
-          },
-        },
+        data = { repository = { pullRequest = { reviewThreads = { nodes = { stale_thread } } } } },
       },
       nil
     )
-    assert.is_nil(review.threads["thread-b"])
-    assert.is_not_nil(review.threads["thread-a"])
-  end)
+    assert.are.equal(1, #requests)
+    assert.are.equal(0, review.threads["thread-a"].revision)
 
-  it("keeps a created review thread through overlapping snapshots in either completion order", function()
-    local Review = require("octo.reviews").Review
-    local function make_thread(id, revision)
-      return {
-        id = id,
-        subjectType = "LINE",
-        line = 10,
-        startLine = 10,
-        originalLine = 10,
-        originalStartLine = 10,
-        diffSide = "RIGHT",
-        startDiffSide = "RIGHT",
-        isOutdated = false,
-        revision = revision,
-      }
-    end
-    local function assert_completion_order(update_first)
-      local review = Review:new { pull_request = {} }
-      review:update_threads { make_thread("thread-b", 0) }
-      local create_sequence = review:next_thread_snapshot_sequence()
-      local update_sequence = review:next_thread_snapshot_sequence()
-      local create_snapshot = { make_thread("thread-a", 0), make_thread("thread-b", 0) }
-      local update_snapshot = { make_thread("thread-b", 1) }
-
-      if update_first then
-        review:update_threads(update_snapshot, update_sequence)
-        review:update_threads(create_snapshot, create_sequence)
-      else
-        review:update_threads(create_snapshot, create_sequence)
-        review:update_threads(update_snapshot, update_sequence)
-      end
-
-      assert.is_not_nil(review.threads["thread-a"])
-      assert.are.equal(1, review.threads["thread-b"].revision)
-    end
-
-    assert_completion_order(true)
-    assert_completion_order(false)
+    settle_second_mutation()
+    assert.are.equal(2, #requests)
+    local authoritative_thread = vim.deepcopy(initial_thread)
+    authoritative_thread.revision = 2
+    requests[2].opts.cb(
+      vim.json.encode {
+        data = { repository = { pullRequest = { reviewThreads = { nodes = { authoritative_thread } } } } },
+      },
+      nil
+    )
+    assert.are.equal(2, review.threads["thread-a"].revision)
   end)
 
   it("does not apply a delayed PR reply delete to the newly selected review", function()

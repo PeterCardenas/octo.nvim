@@ -2258,14 +2258,14 @@ end
 
 ---@param bufnr integer
 ---@param opts { start_line: integer, end_line: integer, commit: string, isOutdated: boolean, isResolved: boolean, path: string, subjectType: octo.SubjectType }
----@param line? integer
+---@param line? integer row where the header virtual text is drawn
 function M.write_review_thread_header(bufnr, opts, line)
-  line = line or vim.api.nvim_buf_line_count(bufnr) - 1
+  line = line or vim.api.nvim_buf_line_count(bufnr)
 
   local conf = config.values
 
   -- clear virtual texts
-  vim.api.nvim_buf_clear_namespace(bufnr, constants.OCTO_THREAD_HEADER_VT_NS, line, line + 2)
+  vim.api.nvim_buf_clear_namespace(bufnr, constants.OCTO_THREAD_HEADER_VT_NS, line, line + 1)
 
   local header_vt = {
     { string.rep(" ", conf.timeline_indent) .. conf.timeline_marker .. " ", "OctoTimelineMarker" },
@@ -2302,7 +2302,7 @@ function M.write_review_thread_header(bufnr, opts, line)
   end
 
   M.write_block(bufnr, { "" })
-  M.write_virtual_text(bufnr, constants.OCTO_THREAD_HEADER_VT_NS, line + 1, header_vt)
+  M.write_virtual_text(bufnr, constants.OCTO_THREAD_HEADER_VT_NS, line, header_vt)
 end
 
 ---@param bufnr integer
