@@ -127,26 +127,75 @@ end
 ---@param callback fun(obj: octo.queries.ReviewThreads): nil
 ---@param on_error? fun(message: string): nil
 function Review:populate_threads(callback, on_error)
-  gh.api.graphql {
-    query = queries.review_threads,
-    F = { owner = self.pull_request.owner, name = self.pull_request.name, number = self.pull_request.number },
-    opts = {
-      hostname = self.pull_request.hostname,
-      cb = gh.create_callback {
-        failure = function(message)
-          if on_error then
-            on_error(message)
-          else
-            utils.error(message)
-          end
-        end,
-        success = function(output)
-          local resp = vim.json.decode(output)
-          callback(resp)
-        end,
+  local all_threads = {} ---@type octo.ReviewThread[]
+  local complete_response ---@type octo.queries.ReviewThreads?
+  local function fail(message)
+    if on_error then
+      on_error(message)
+    else
+      utils.error(message)
+    end
+  end
+
+  ---@param before_cursor string?
+  local function request_page(before_cursor)
+    ---@type table<string, string|integer>
+    local fields = { owner = self.pull_request.owner, name = self.pull_request.name, number = self.pull_request.number }
+    if before_cursor then
+      fields.beforeCursor = before_cursor
+    end
+    gh.api.graphql {
+      query = queries.review_threads,
+      F = fields,
+      opts = {
+        hostname = self.pull_request.hostname,
+        cb = gh.create_callback {
+          failure = fail,
+          success = function(output)
+            local response = vim.json.decode(output)
+            local pull_request = vim.tbl_get(response, "data", "repository", "pullRequest")
+            local connection = type(pull_request) == "table" and pull_request.reviewThreads or nil
+            if type(connection) ~= "table" or type(connection.nodes) ~= "table" then
+              fail "GitHub returned no review threads"
+              return
+            end
+            if not complete_response then
+              complete_response = response
+            end
+            vim.list_extend(all_threads, connection.nodes)
+
+            local page_info = connection.pageInfo
+            if type(page_info) == "table" and page_info.hasPreviousPage == true then
+              if type(page_info.startCursor) ~= "string" or page_info.startCursor == "" then
+                fail "GitHub returned no cursor for the previous review-thread page"
+                return
+              end
+              request_page(page_info.startCursor)
+              return
+            end
+
+            if type(complete_response) ~= "table" then
+              fail "GitHub returned no review threads"
+              return
+            end
+            local complete_pull_request = vim.tbl_get(complete_response, "data", "repository", "pullRequest")
+            if type(complete_pull_request) ~= "table" or type(complete_pull_request.reviewThreads) ~= "table" then
+              fail "GitHub returned no review threads"
+              return
+            end
+            complete_pull_request.reviewThreads.nodes = all_threads
+            complete_pull_request.reviewThreads.pageInfo = {
+              hasPreviousPage = false,
+              hasNextPage = false,
+            }
+            callback(complete_response)
+          end,
+        },
       },
-    },
-  }
+    }
+  end
+
+  request_page(nil)
 end
 
 function Review:browse()
@@ -180,7 +229,7 @@ function Review:start()
     self.id = resp.data.addPullRequestReview.pullRequestReview.id
     require("octo.reviews").close_browse_reviews_for_pull_request(self.pull_request)
     local threads = resp.data.addPullRequestReview.pullRequestReview.pullRequest.reviewThreads.nodes
-    self:update_threads(threads, false, true)
+    self:update_threads(threads, true)
   end, function(message)
     self:fail_loading(layout, "Failed to start review: " .. message)
   end, layout, commit_oid)
@@ -613,7 +662,7 @@ function Review:refresh_threads_after_mutations()
       return
     end
     self.thread_refresh_error = nil
-    self:update_threads(threads, connection.pageInfo and connection.pageInfo.hasPreviousPage == true)
+    self:update_threads(threads)
   end, function(message)
     local invalidated = retry_if_invalidated()
     if not invalidated then
@@ -624,15 +673,14 @@ function Review:refresh_threads_after_mutations()
 end
 
 ---@param threads octo.ReviewThread[]
----@param preserve_unseen? boolean
 ---@param seed_during_start? boolean
-function Review:update_threads(threads, preserve_unseen, seed_during_start)
+function Review:update_threads(threads, seed_during_start)
   local mutation_count = self.thread_mutations_in_flight or 0
   if mutation_count > 0 and not (seed_during_start and mutation_count == 1) then
     return
   end
 
-  local updated_threads = preserve_unseen and vim.deepcopy(self.threads) or {}
+  local updated_threads = {}
   for _, thread in ipairs(threads) do
     if thread.subjectType == "FILE" then
       -- File-level threads have no meaningful line numbers.
@@ -655,13 +703,7 @@ function Review:update_threads(threads, preserve_unseen, seed_during_start)
       updated_threads[tostring(thread.id)] = thread
     end
   end
-  if preserve_unseen then
-    for thread_id, thread in pairs(updated_threads) do
-      self.threads[thread_id] = thread
-    end
-  else
-    self.threads = updated_threads
-  end
+  self.threads = updated_threads
   self:reconcile_open_thread_headers()
   local layout = self.layout
   if layout and self:is_loading_layout(layout) then
@@ -676,7 +718,7 @@ end
 
 function Review:reconcile_open_thread_headers()
   for bufnr, buffer in pairs(_G.octo_buffers or {}) do
-    if buffer.kind == "reviewthread" and vim.api.nvim_buf_is_valid(bufnr) then
+    if (buffer.kind == "reviewthread" or buffer.kind == "pull") and vim.api.nvim_buf_is_valid(bufnr) then
       for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(bufnr, constants.OCTO_THREAD_NS, 0, -1, {})) do
         local metadata = (buffer.threadsMetadata or {})[tostring(mark[1])]
         local thread = metadata and self.threads[tostring(metadata.threadId)]

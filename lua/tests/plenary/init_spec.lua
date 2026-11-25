@@ -544,8 +544,8 @@ describe("Octo module:", function()
     octo.load_buffer { bufnr = bufnr }
 
     assert.are.same({ owner = "owner", name = "repo", number = 7 }, graphql_opts.F)
-    assert.are.same("/repos/{repo}/compare/{base}...{head}", get_opts[1])
-    assert.are.same({ repo = "owner/repo", base = "base", head = "head" }, get_opts.format)
+    assert.are.same("/repos/{repo}/pulls/{number}", get_opts[1])
+    assert.are.same({ repo = "owner/repo", number = 7 }, get_opts.format)
     assert.are.same("base...head", _G.octo_buffers[bufnr]:get_diff_fingerprint())
     assert.are.same("diff", vim.bo[bufnr].filetype)
     assert.are.same(false, vim.bo[bufnr].modifiable)
@@ -1231,7 +1231,7 @@ describe("Octo module:", function()
     assert.are.same("base...head", loaded.diffFingerprint)
   end)
 
-  it("retries and repaints a diff when confirmation sees a newer PR revision", function()
+  it("re-fetches the PR diff when the base moves during the request", function()
     local diff_requests = {}
     local fingerprint_requests = {}
     local errors = 0
@@ -1272,22 +1272,22 @@ describe("Octo module:", function()
     assert.is_nil(painted[1].diffFingerprint)
 
     assert.are.same(2, #fingerprint_requests, "confirm after painting the REST diff")
-    fingerprint_requests[2].opts.cb(fingerprint("base-a", "head-b"), nil, 0)
+    fingerprint_requests[2].opts.cb(fingerprint("base-b", "head-a"), nil, 0)
 
     assert.are.same(2, #diff_requests)
-    diff_requests[2].opts.cb("diff for head-b", nil, 0)
+    diff_requests[2].opts.cb("PR diff after base move", nil, 0)
     assert.are.same(2, #painted)
-    assert.are.same("diff for head-b", painted[2].diff)
+    assert.are.same("PR diff after base move", painted[2].diff)
     assert.is_nil(painted[2].diffFingerprint)
     assert.are.same(3, #fingerprint_requests)
-    fingerprint_requests[3].opts.cb(fingerprint("base-a", "head-b"), nil, 0)
+    fingerprint_requests[3].opts.cb(fingerprint("base-b", "head-a"), nil, 0)
     assert.are.same(0, errors)
     assert.is_true(settled.verified)
     assert.are.same(painted[2], settled.obj)
-    assert.are.same("base-a...head-b", settled.obj.diffFingerprint)
+    assert.are.same("base-b...head-a", settled.obj.diffFingerprint)
   end)
 
-  it("keeps the latest diff visible without caching after three unconfirmed revisions", function()
+  it("keeps the latest diff visible without caching after one re-fetch is also unconfirmed", function()
     local diff_requests = {}
     local fingerprint_requests = {}
     local painted = {}
@@ -1325,20 +1325,20 @@ describe("Octo module:", function()
       end
     )
     fingerprint_requests[1].opts.cb(fingerprint "head-a", nil, 0)
-    for attempt = 1, 3 do
+    for attempt = 1, 2 do
       diff_requests[attempt].opts.cb("latest diff " .. attempt, nil, 0)
       fingerprint_requests[attempt + 1].opts.cb(fingerprint("head-" .. string.char(97 + attempt)), nil, 0)
     end
 
-    assert.are.same(3, #painted)
-    assert.are.same("latest diff 3", settled.obj.diff)
+    assert.are.same(2, #painted)
+    assert.are.same("latest diff 2", settled.obj.diff)
     assert.is_nil(settled.obj.diffFingerprint)
     assert.is_false(settled.verified)
     assert.are.same(0, errors)
     assert.are.same(1, #warnings)
   end)
 
-  it("fetches an immutable compare diff for the fingerprint observed before the request", function()
+  it("fetches the PR diff endpoint after the fingerprint preflight", function()
     local diff_request
     local fingerprint_requests = {}
     local painted = {}
@@ -1384,9 +1384,9 @@ describe("Octo module:", function()
     )
 
     assert.is_table(diff_request)
-    assert.are.same("/repos/{repo}/compare/{base}...{head}", diff_request[1])
-    assert.are.same({ repo = "owner/repo", base = "base-b", head = "head-b" }, diff_request.format)
-    diff_request.opts.cb("diff captured for the immutable B comparison", nil, 0)
+    assert.are.same("/repos/{repo}/pulls/{number}", diff_request[1])
+    assert.are.same({ repo = "owner/repo", number = 7 }, diff_request.format)
+    diff_request.opts.cb("diff captured by the PR diff endpoint", nil, 0)
     assert.are.same(1, #painted)
     assert.are.same("Pull diff title", painted[1].title)
     assert.are.same(2, #fingerprint_requests)
@@ -1398,6 +1398,7 @@ describe("Octo module:", function()
       0
     )
 
+    assert.are.same("diff captured by the PR diff endpoint", settled.obj.diff)
     assert.are.same("base-b...head-b", settled.obj.diffFingerprint)
     assert.is_true(settled.verified)
   end)
@@ -1621,7 +1622,7 @@ describe("Octo module:", function()
     assert.are.same("base...head", writes[1].object.diffFingerprint)
   end)
 
-  it("does not cache an exhausted pull diff retry and keeps the latest paint", function()
+  it("does not cache an exhausted one-time pull diff retry and keeps the latest paint", function()
     config.values.persistent_cache.enabled = true
     polling.track_buffer = function() end
     local bufnr = create_named_buffer "octo://github.com/owner/repo/pull/17/diff"
@@ -1652,13 +1653,13 @@ describe("Octo module:", function()
 
     octo.load_buffer { bufnr = bufnr }
     fingerprint_requests[1].opts.cb(fingerprint "head-a", nil, 0)
-    for attempt = 1, 3 do
+    for attempt = 1, 2 do
       diff_requests[attempt].opts.cb("latest diff " .. attempt, nil, 0)
       fingerprint_requests[attempt + 1].opts.cb(fingerprint("head-" .. string.char(97 + attempt)), nil, 0)
     end
 
     assert.are.same(0, #writes)
-    assert.are.same("latest diff 3", _G.octo_buffers[bufnr].node.diff)
+    assert.are.same("latest diff 2", _G.octo_buffers[bufnr].node.diff)
     assert.is_nil(_G.octo_buffers[bufnr].node.diffFingerprint)
     assert.are.same(1, #warnings)
   end)

@@ -2260,6 +2260,7 @@ end
 ---@param opts { start_line: integer, end_line: integer, commit: string, isOutdated: boolean, isResolved: boolean, path: string, subjectType: octo.SubjectType }
 ---@param line? integer row where the header virtual text is drawn
 function M.write_review_thread_header(bufnr, opts, line)
+  local append_blank_line = line == nil
   line = line or vim.api.nvim_buf_line_count(bufnr)
 
   local conf = config.values
@@ -2301,7 +2302,9 @@ function M.write_review_thread_header(bufnr, opts, line)
     end
   end
 
-  M.write_block(bufnr, { "" })
+  if append_blank_line then
+    M.write_block(bufnr, { "" })
+  end
   M.write_virtual_text(bufnr, constants.OCTO_THREAD_HEADER_VT_NS, line, header_vt)
 end
 

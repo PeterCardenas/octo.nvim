@@ -977,6 +977,12 @@ end
 function OctoBuffer:do_add_thread_comment(comment_metadata)
   -- Keep late thread reconciliation on the review that dispatched this mutation.
   local originating_review = require("octo.reviews").get_current_review()
+  if not originating_review or originating_review.id == -1 then
+    comment_metadata.creating = nil
+    utils.error "Please start or resume a review first"
+    return
+  end
+  comment_metadata.reviewId = originating_review.id
   -- create new thread reply
   local query = graphql(
     "add_pull_request_review_comment_mutation",
@@ -1051,6 +1057,12 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
     comment_metadata.creating = nil
     return
   end
+  if review.id == -1 then
+    comment_metadata.creating = nil
+    utils.error "Please start or resume a review first"
+    return
+  end
+  comment_metadata.reviewId = review.id
   local layout = review.layout
   local file = layout:get_current_file()
   if not file then

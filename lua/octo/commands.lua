@@ -1643,6 +1643,14 @@ function M.delete_comment()
         converted_to_draft = true
         comment.id = -1
         comment.savedBody = ""
+        if type(comment.replyTo) == "table" then
+          comment.replyToRest = comment.replyToRest
+            or (type(comment.replyTo.url) == "string" and utils.extract_rest_id(comment.replyTo.url))
+          comment.replyTo = comment.replyTo.id
+        end
+        if comment.kind == "PullRequestReviewComment" and comment.state == "PENDING" and originating_review then
+          comment.reviewId = originating_review.id
+        end
         comment.creating = nil
         comment.updating = nil
         comment.queuedBody = nil
@@ -1904,8 +1912,12 @@ function M.delete_comment()
                 end
                 if review_was_deleted then
                   review:update_threads(threads)
+                  review.id = -1
                   review:create(function(resp)
                     review.id = resp.data.addPullRequestReview.pullRequestReview.id
+                    if comment.id == -1 and vim.tbl_contains(buffer.commentsMetadata, comment) then
+                      comment.reviewId = review.id
+                    end
                     local updated_threads =
                       resp.data.addPullRequestReview.pullRequestReview.pullRequest.reviewThreads.nodes
                     review:update_threads(updated_threads)

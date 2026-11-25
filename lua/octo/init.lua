@@ -1058,7 +1058,7 @@ end
 ---@param on_settled? fun(obj: table, verified: boolean): nil
 function M.load_pull_diff(repo, number, hostname, cb, on_error, auth_context, on_settled)
   local owner, name = utils.split_repo(repo)
-  local max_attempts = 3
+  local max_attempts = 2
   local attempt = 1
   local fingerprint, updated_at, title = "", nil, nil
   local latest_diff ---@type table?
@@ -1225,15 +1225,8 @@ function M.load_pull_diff(repo, number, hostname, cb, on_error, auth_context, on
     if settled then
       return
     end
-    local base_oid, head_oid = fingerprint:match "^(.-)%.%.%.(.+)$"
-    local endpoint, format
-    if base_oid and head_oid then
-      endpoint = "/repos/{repo}/compare/{base}...{head}"
-      format = { repo = repo, base = base_oid, head = head_oid }
-    else
-      endpoint = "/repos/{repo}/pulls/{number}"
-      format = { repo = repo, number = number }
-    end
+    local endpoint = "/repos/{repo}/pulls/{number}"
+    local format = { repo = repo, number = number }
     gh.api.get {
       endpoint,
       format = format,

@@ -501,10 +501,10 @@ describe("Reviews module:", function()
     eq(90, vim.tbl_count(review.threads))
     eq("thread_1", review.threads.thread_1.id)
     eq("thread_90", review.threads.thread_90.id)
-    assert.matches("reviewThreads%(last:100%)", require("octo.gh.queries").review_threads)
+    assert.matches("reviewThreads%(last:100, before:%$beforeCursor%)", require("octo.gh.queries").review_threads)
   end)
 
-  it("merges unseen threads when the bounded refresh page has older results", function()
+  it("paginates an authoritative refresh and removes deleted and outdated threads", function()
     local review = reviews.Review:new {
       id = "pr_1",
       repo = "owner/repo",
@@ -512,31 +512,77 @@ describe("Reviews module:", function()
       name = "repo",
       number = 1,
     }
-    local old_thread = vim.deepcopy(make_thread())
-    old_thread.id = "thread_before_page"
-    review.threads[old_thread.id] = old_thread
-    local threads = {}
-    for index = 1, 100 do
+    for index = 1, 102 do
       local thread = vim.deepcopy(make_thread())
-      thread.id = "thread_page_" .. index
-      threads[index] = thread
+      thread.id = "thread_" .. index
+      review.threads[thread.id] = thread
     end
-    review.populate_threads = function(_, callback)
-      callback {
-        data = {
-          repository = {
-            pullRequest = {
-              reviewThreads = { nodes = threads, pageInfo = { hasPreviousPage = true } },
-            },
-          },
-        },
-      }
+    local requests = {}
+    gh.api.graphql = function(request)
+      requests[#requests + 1] = request
     end
 
     review:refresh_threads_after_mutations()
+    assert.are.equal(1, #requests)
 
-    eq(old_thread, review.threads.thread_before_page)
-    eq(100, vim.tbl_count(review.threads) - 1)
+    local latest_threads = {}
+    for index = 1, 100 do
+      if index ~= 3 then
+        local thread = vim.deepcopy(make_thread())
+        thread.id = "thread_" .. index
+        thread.isOutdated = index == 2
+        latest_threads[#latest_threads + 1] = thread
+      end
+    end
+    requests[1].opts.cb(
+      vim.json.encode {
+        data = {
+          repository = {
+            pullRequest = {
+              reviewThreads = {
+                nodes = latest_threads,
+                pageInfo = { hasPreviousPage = true, hasNextPage = false, startCursor = "oldest-cursor" },
+              },
+            },
+          },
+        },
+      },
+      nil,
+      0
+    )
+
+    assert.are.equal(2, #requests, "a previous-page cursor must be followed until the connection is complete")
+    assert.are.equal("oldest-cursor", requests[2].F.beforeCursor)
+    local older_threads = {}
+    for index = 101, 102 do
+      local thread = vim.deepcopy(make_thread())
+      thread.id = "thread_" .. index
+      older_threads[#older_threads + 1] = thread
+    end
+    requests[2].opts.cb(
+      vim.json.encode {
+        data = {
+          repository = {
+            pullRequest = {
+              reviewThreads = {
+                nodes = older_threads,
+                pageInfo = { hasPreviousPage = false, hasNextPage = false, startCursor = "oldest" },
+              },
+            },
+          },
+        },
+      },
+      nil,
+      0
+    )
+
+    assert.are.equal(100, vim.tbl_count(review.threads))
+    assert.is_nil(review.threads.thread_3, "a deleted entry omitted from the latest page must be removed")
+    assert.is_nil(review.threads.thread_2, "an entry returned as outdated must be evicted")
+    assert.is_not_nil(review.threads.thread_1)
+    assert.is_not_nil(review.threads.thread_101)
+    assert.is_not_nil(review.threads.thread_102)
+    assert.matches("reviewThreads%(last:100, before:%$beforeCursor%)", require("octo.gh.queries").review_threads)
   end)
 
   it("keeps the successful start-review snapshot when the follow-up read fails", function()

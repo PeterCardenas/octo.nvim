@@ -70,6 +70,7 @@ query($owner: String!, $name: String!, $number: Int!) {
   ---    pullRequest: {
   ---      reviewThreads: {
   ---        nodes: octo.ReviewThread[],
+  ---        pageInfo: octo.PageInfo,
   ---      },
   ---    },
   ---  },
@@ -77,12 +78,12 @@ query($owner: String!, $name: String!, $number: Int!) {
 
   -- https://docs.github.com/en/free-pro-team@latest/graphql/reference/objects#pullrequestreviewthread
   M.review_threads = [[
-query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+query($owner: String!, $name: String!, $number: Int!, $beforeCursor: String, $endCursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       baseRefOid
       headRefOid
-      reviewThreads(last:100) {
+      reviewThreads(last:100, before:$beforeCursor) {
         nodes {
           ...ReviewThreadInformationFragment
           comments(first: 100, after: $endCursor) {
@@ -97,6 +98,9 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
         }
         pageInfo {
           hasPreviousPage
+          hasNextPage
+          startCursor
+          endCursor
         }
       }
     }
