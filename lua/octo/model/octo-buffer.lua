@@ -118,12 +118,52 @@ local function comment_mutation_error(message)
   return message
 end
 
+---@param message string
+---@param review_id string
+---@return boolean
+local function is_missing_review_id_error(message, review_id)
+  local normalized = message:lower()
+  local reported_id = message:match "global id of ['\"]([^'\"]+)['\"]"
+  return normalized:find("could not resolve to a node", 1, true) ~= nil and reported_id == review_id
+end
+
+---@param self OctoBuffer
+---@param metadata CommentMetadata
+---@param message string
+local function report_pending_comment_error(self, metadata, message)
+  metadata.creating = nil
+  metadata.queuedBody = nil
+  if is_live_comment_metadata(self, metadata) then
+    pcall(function()
+      self:update_metadata()
+      self:refresh_signs_after_save()
+    end)
+  end
+  utils.error(comment_mutation_error(message))
+end
+
+---@param review Review
+---@param metadata CommentMetadata
+---@param callback fun(review_id: string): nil
+---@param on_error fun(message: string): nil
+local function with_pending_review_id(review, metadata, callback, on_error)
+  if not (metadata.reviewIdNeedsValidation or review.pending_id_needs_validation or review.id == -1) then
+    callback(review.id --[[@as string]])
+    return
+  end
+  if type(review.resolve_pending_review) ~= "function" then
+    on_error "Cannot resolve the pending review for this comment"
+    return
+  end
+  review:resolve_pending_review(callback, on_error)
+end
+
 ---@param self OctoBuffer
 ---@param metadata CommentMetadata
 ---@param submit fun(callback: fun(output: string?, stderr: string?, status: integer?))
 ---@param on_success fun(output: string)
 ---@param on_settle? fun()
-local function run_comment_mutation(self, metadata, submit, on_success, on_settle)
+local function run_comment_mutation(self, metadata, submit, on_success, on_settle, on_error)
   local settled = false
   local function finish()
     if settled then
@@ -137,6 +177,10 @@ local function run_comment_mutation(self, metadata, submit, on_success, on_settl
 
   local function fail(message)
     if settled then
+      return
+    end
+    if on_error and on_error(message) then
+      finish()
       return
     end
     metadata.creating = nil
@@ -240,6 +284,56 @@ local function find_thread_mark_for_reply(self, comment_metadata)
       ) or (reply_to and thread.replyTo and tostring(reply_to) == tostring(thread.replyTo))
     then
       return mark_id
+    end
+  end
+end
+
+---@param self OctoBuffer
+---@param comment_metadata CommentMetadata
+---@return ThreadMetadata?, string?
+local function find_thread_for_comment(self, comment_metadata)
+  local comment_mark = vim.api.nvim_buf_get_extmark_by_id(
+    self.bufnr,
+    constants.OCTO_COMMENT_NS,
+    comment_metadata.extmark,
+    { details = true }
+  )
+  if not comment_mark[1] or not comment_mark[3] then
+    return
+  end
+
+  local only_pending ---@type ThreadMetadata?
+  local pending_count = 0
+  for mark_id, thread_metadata in pairs(self.threadsMetadata) do
+    local numeric_mark_id = tonumber(mark_id)
+    local thread_mark = numeric_mark_id
+        and vim.api.nvim_buf_get_extmark_by_id(
+          self.bufnr,
+          constants.OCTO_THREAD_NS,
+          numeric_mark_id,
+          { details = true }
+        )
+      or {}
+    if
+      thread_mark[1]
+      and thread_mark[3]
+      and type(thread_mark[3].end_row) == "number"
+      and comment_mark[1] >= thread_mark[1]
+      and comment_mark[1] < thread_mark[3].end_row
+    then
+      return thread_metadata, mark_id
+    end
+    if tonumber(thread_metadata.threadId) == -1 then
+      pending_count = pending_count + 1
+      only_pending = thread_metadata
+    end
+  end
+
+  if pending_count == 1 then
+    for mark_id, thread_metadata in pairs(self.threadsMetadata) do
+      if thread_metadata == only_pending then
+        return thread_metadata, mark_id
+      end
     end
   end
 end
@@ -979,84 +1073,117 @@ end
 function OctoBuffer:do_add_thread_comment(comment_metadata)
   -- Keep late thread reconciliation on the review that dispatched this mutation.
   local originating_review = require("octo.reviews").get_current_review()
-  if not originating_review or originating_review.id == -1 then
+  if not originating_review then
     comment_metadata.creating = nil
     utils.error "Please start or resume a review first"
     return
   end
-  comment_metadata.reviewId = originating_review.id
-  -- create new thread reply
-  local query = graphql(
-    "add_pull_request_review_comment_mutation",
-    comment_metadata.replyTo,
-    comment_metadata.body,
-    comment_metadata.reviewId
-  )
-  local settle_thread_mutation = begin_review_thread_mutation(originating_review)
-  run_comment_mutation(self, comment_metadata, function(callback)
-    gh.api.graphql {
-      f = { query = query },
-      opts = { cb = callback },
-    }
-  end, function(output)
-    ---@type octo.mutations.AddPullRequestReviewComment
-    local resp = vim.json.decode(output)
-    local resp_comment = vim.tbl_get(resp, "data", "addPullRequestReviewComment", "comment")
-    if type(resp_comment) ~= "table" then
-      error "GitHub returned no created review comment"
-    end
-    validate_created_comment(resp_comment.id, resp_comment.body)
-    comment_metadata.creating = nil
-    if not has_comment_metadata(self, comment_metadata) then
-      return
-    end
-    comment_metadata.id = resp_comment.id
-    comment_metadata.savedBody = resp_comment.body
-    apply_queued_create_body(self, comment_metadata, originating_review, true)
 
-    local threads = resp_comment.pullRequest.reviewThreads.nodes
-    if not is_live_comment_metadata(self, comment_metadata) then
-      return
-    end
-    self:update_metadata()
-    local comment_end = comment_metadata.endLine
-    if originating_review then
-      originating_review:update_threads(threads)
-    end
-    self:refresh_signs_after_save()
-
-    -- update thread map
-    local thread_id ---@type string
-    for _, thread in ipairs(threads) do
-      for _, c in ipairs(thread.comments.nodes) do
-        if c.id == resp_comment.id then
-          thread_id = thread.id
-          break
+  local function submit_with_review_id(review_id, retried)
+    comment_metadata.reviewId = review_id
+    comment_metadata.reviewIdNeedsValidation = nil
+    local query =
+      graphql("add_pull_request_review_comment_mutation", comment_metadata.replyTo, comment_metadata.body, review_id)
+    local settle_thread_mutation = begin_review_thread_mutation(originating_review)
+    run_comment_mutation(
+      self,
+      comment_metadata,
+      function(callback)
+        gh.api.graphql {
+          f = { query = query },
+          opts = { cb = callback },
+        }
+      end,
+      function(output)
+        ---@type octo.mutations.AddPullRequestReviewComment
+        local resp = vim.json.decode(output)
+        local resp_comment = vim.tbl_get(resp, "data", "addPullRequestReviewComment", "comment")
+        if type(resp_comment) ~= "table" then
+          error "GitHub returned no created review comment"
         end
+        validate_created_comment(resp_comment.id, resp_comment.body)
+        comment_metadata.creating = nil
+        if not has_comment_metadata(self, comment_metadata) then
+          return
+        end
+        comment_metadata.id = resp_comment.id
+        comment_metadata.savedBody = resp_comment.body
+        apply_queued_create_body(self, comment_metadata, originating_review, true)
+
+        local threads = resp_comment.pullRequest.reviewThreads.nodes
+        if not is_live_comment_metadata(self, comment_metadata) then
+          return
+        end
+        self:update_metadata()
+        local comment_end = comment_metadata.endLine
+        originating_review:update_threads(threads)
+        self:refresh_signs_after_save()
+
+        local thread_id ---@type string?
+        for _, thread in ipairs(threads) do
+          for _, created_comment in ipairs(thread.comments.nodes) do
+            if created_comment.id == resp_comment.id then
+              thread_id = thread.id
+              break
+            end
+          end
+        end
+        local mark_id ---@type string?
+        for existing_mark_id, thread_metadata in pairs(self.threadsMetadata) do
+          if tostring(thread_metadata.threadId) == tostring(thread_id) then
+            mark_id = existing_mark_id
+          end
+        end
+        if mark_id and comment_end then
+          -- Keep the last visually inserted reply inside the live thread after callbacks race.
+          extend_thread_end(self, mark_id, comment_end)
+        end
+      end,
+      settle_thread_mutation,
+      function(message)
+        if retried or not is_missing_review_id_error(message, comment_metadata.reviewId) then
+          return false
+        end
+        originating_review.pending_id_needs_validation = true
+        with_pending_review_id(originating_review, comment_metadata, function(replacement_id)
+          submit_with_review_id(replacement_id, true)
+        end, function(resolve_error)
+          report_pending_comment_error(self, comment_metadata, resolve_error)
+        end)
+        return true
       end
-    end
-    local mark_id ---@type string?
-    for existing_mark_id, thread_metadata in pairs(self.threadsMetadata) do
-      if thread_metadata.threadId == thread_id then
-        mark_id = existing_mark_id
-      end
-    end
-    if mark_id and comment_end then
-      -- Keep the last visually inserted reply inside the live thread after callbacks race.
-      extend_thread_end(self, mark_id, comment_end)
-    end
-  end, settle_thread_mutation)
+    )
+  end
+
+  with_pending_review_id(originating_review, comment_metadata, function(review_id)
+    submit_with_review_id(review_id, false)
+  end, function(message)
+    report_pending_comment_error(self, comment_metadata, message)
+  end)
 end
 
 ---Adds a new review comment thread to the current review.
 ---@param comment_metadata CommentMetadata
 ---@return nil
-function OctoBuffer:do_add_new_thread(comment_metadata)
+function OctoBuffer:do_add_new_thread(comment_metadata, retried_review_id)
   --TODO: How to create a new thread on a line where there is already one
 
   local review = require("octo.reviews").get_current_review()
   if not review then
     comment_metadata.creating = nil
+    return
+  end
+  if
+    not retried_review_id
+    and (comment_metadata.reviewIdNeedsValidation or review.pending_id_needs_validation or review.id == -1)
+  then
+    with_pending_review_id(review, comment_metadata, function(review_id)
+      comment_metadata.reviewId = review_id
+      comment_metadata.reviewIdNeedsValidation = nil
+      self:do_add_new_thread(comment_metadata)
+    end, function(message)
+      report_pending_comment_error(self, comment_metadata, message)
+    end)
     return
   end
   if review.id == -1 then
@@ -1106,68 +1233,72 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
     end
 
     local settle_thread_mutation = begin_review_thread_mutation(review)
-    run_comment_mutation(self, comment_metadata, function(callback)
-      gh.api.graphql {
-        query = mutations.add_pull_request_review_thread,
-        F = { input = input },
-        opts = { cb = callback },
-      }
-    end, function(output)
-      ---@type octo.mutations.AddPullRequestReviewThread
-      local resp = vim.tbl_get(vim.json.decode(output), "data", "addPullRequestReviewThread")
-      if utils.is_blank(resp) then
-        error "GitHub returned no review thread"
-      end
-      local new_comment = vim.tbl_get(resp, "thread", "comments", "nodes", 1)
-      if type(new_comment) ~= "table" then
-        error "GitHub returned no review comment"
-      end
-      validate_created_comment(new_comment.id, new_comment.body)
-      comment_metadata.creating = nil
-
-      -- Register new thread id
-      local new_thread
-      for _, thread in pairs(self.threadsMetadata) do
-        if tonumber(thread.threadId) == -1 then
-          new_thread = thread
-          break
+    run_comment_mutation(
+      self,
+      comment_metadata,
+      function(callback)
+        gh.api.graphql {
+          query = mutations.add_pull_request_review_thread,
+          F = { input = input },
+          opts = { cb = callback },
+        }
+      end,
+      function(output)
+        ---@type octo.mutations.AddPullRequestReviewThread
+        local resp = vim.tbl_get(vim.json.decode(output), "data", "addPullRequestReviewThread")
+        if utils.is_blank(resp) then
+          error "GitHub returned no review thread"
         end
-      end
+        local new_comment = vim.tbl_get(resp, "thread", "comments", "nodes", 1)
+        if type(new_comment) ~= "table" then
+          error "GitHub returned no review comment"
+        end
+        validate_created_comment(new_comment.id, new_comment.body)
+        comment_metadata.creating = nil
 
-      if new_thread then
-        new_thread.threadId = resp.thread.id
-        new_thread.replyTo = new_comment.id
-      end
-      if has_comment_metadata(self, comment_metadata) then
-        comment_metadata.id = new_comment.id
-        comment_metadata.savedBody = new_comment.body
-        if is_live_comment_metadata(self, comment_metadata) then
-          self:update_metadata()
-          local review_threads = resp.thread.pullRequest.reviewThreads.nodes
-          if review then
-            review:update_threads(review_threads)
+        -- Bind this response to the section containing the dispatched draft.
+        local new_thread = find_thread_for_comment(self, comment_metadata)
+        if new_thread then
+          new_thread.threadId = resp.thread.id
+          new_thread.replyTo = new_comment.id
+        end
+        if has_comment_metadata(self, comment_metadata) then
+          comment_metadata.id = new_comment.id
+          comment_metadata.savedBody = new_comment.body
+          if is_live_comment_metadata(self, comment_metadata) then
+            self:update_metadata()
+            local review_threads = resp.thread.pullRequest.reviewThreads.nodes
+            if review then
+              review:update_threads(review_threads)
+            end
+            self:refresh_signs_after_save()
           end
-          self:refresh_signs_after_save()
+          apply_queued_create_body(self, comment_metadata, review, true)
         end
-        apply_queued_create_body(self, comment_metadata, review, true)
+      end,
+      settle_thread_mutation,
+      function(message)
+        if retried_review_id or not is_missing_review_id_error(message, comment_metadata.reviewId) then
+          return false
+        end
+        review.pending_id_needs_validation = true
+        with_pending_review_id(review, comment_metadata, function(replacement_id)
+          comment_metadata.reviewId = replacement_id
+          self:do_add_new_thread(comment_metadata, true)
+        end, function(resolve_error)
+          report_pending_comment_error(self, comment_metadata, resolve_error)
+        end)
+        return true
       end
-    end, settle_thread_mutation)
+    )
   elseif review_level == "COMMIT" then
     if isMultiline then
       comment_metadata.creating = nil
       utils.error "Can't create a multiline comment at the commit level"
       return
     else
-      -- get the original thread location when recreating a retained root comment
-      local pending_thread ---@type ThreadMetadata?
-      for _, thread in
-        ipairs(vim.tbl_values(self.threadsMetadata) --[[@as ThreadMetadata[] ]])
-      do
-        if tonumber(thread.threadId) == -1 then
-          pending_thread = thread
-          break
-        end
-      end
+      -- Reuse the location only from the draft's own section.
+      local pending_thread = find_thread_for_comment(self, comment_metadata)
       local line = pending_thread and pending_thread.line ---@type integer?
       if not line then
         comment_metadata.creating = nil
@@ -1175,10 +1306,20 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
         return
       end
       local comment_side = pending_thread and pending_thread.diffSide or comment_metadata.diffSide
-      local commit_oid = pending_thread and pending_thread.commitOid or layout.right.commit
-      local path = pending_thread and pending_thread.path or comment_metadata.path
+      local commit_oid = layout.right.commit
+      local path = file.path
+      local retained_root = pending_thread and utils.is_blank(pending_thread.replyTo)
+      if
+        type(commit_oid) ~= "string"
+        or type(path) ~= "string"
+        or (retained_root and (pending_thread.commitOid ~= commit_oid or pending_thread.path ~= path))
+      then
+        comment_metadata.creating = nil
+        utils.error "Retained comment location does not match the selected commit diff"
+        return
+      end
 
-      -- we need to convert the line number to a diff line number (position)
+      -- Commit, path, and position must all describe the selected file diff.
       local position = line
       if file.status ~= "A" then
         -- for non-added files (modified), check we are in a valid comment range
@@ -1231,6 +1372,11 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
         elseif comment_side == "LEFT" then
           position = map.left_side_lines[tostring(line)]
         end
+        if type(position) ~= "number" then
+          comment_metadata.creating = nil
+          utils.error "Cannot map the comment line to the selected commit diff"
+          return
+        end
         position = position + offset - 1
       end
 
@@ -1243,56 +1389,70 @@ function OctoBuffer:do_add_new_thread(comment_metadata)
         position
       )
       local settle_thread_mutation = begin_review_thread_mutation(review)
-      run_comment_mutation(self, comment_metadata, function(callback)
-        gh.api.graphql {
-          f = { query = query },
-          opts = { cb = callback },
-        }
-      end, function(output)
-        ---@type octo.mutations.AddPullRequestReviewCommitThread
-        local resp = vim.json.decode(output).data.addPullRequestReviewComment
-        local resp_comment = type(resp) == "table" and resp.comment or nil
-        if type(resp_comment) ~= "table" then
-          error "GitHub returned no review comment"
-        end
-        validate_created_comment(resp_comment.id, resp_comment.body)
-        comment_metadata.creating = nil
-        if has_comment_metadata(self, comment_metadata) then
-          local threads = resp_comment.pullRequest.reviewThreads.nodes
-          local created_thread
-          for _, thread in ipairs(threads) do
-            for _, created_comment in ipairs(thread.comments.nodes) do
-              if created_comment.id == resp_comment.id then
-                created_thread = thread
+      run_comment_mutation(
+        self,
+        comment_metadata,
+        function(callback)
+          gh.api.graphql {
+            f = { query = query },
+            opts = { cb = callback },
+          }
+        end,
+        function(output)
+          ---@type octo.mutations.AddPullRequestReviewCommitThread
+          local resp = vim.json.decode(output).data.addPullRequestReviewComment
+          local resp_comment = type(resp) == "table" and resp.comment or nil
+          if type(resp_comment) ~= "table" then
+            error "GitHub returned no review comment"
+          end
+          validate_created_comment(resp_comment.id, resp_comment.body)
+          comment_metadata.creating = nil
+          if has_comment_metadata(self, comment_metadata) then
+            local threads = resp_comment.pullRequest.reviewThreads.nodes
+            local created_thread
+            for _, thread in ipairs(threads) do
+              for _, created_comment in ipairs(thread.comments.nodes) do
+                if created_comment.id == resp_comment.id then
+                  created_thread = thread
+                  break
+                end
+              end
+              if created_thread then
                 break
               end
             end
-            if created_thread then
-              break
+            if created_thread and pending_thread then
+              pending_thread.threadId = created_thread.id
+              pending_thread.replyTo = resp_comment.id
             end
-          end
-          if created_thread then
-            for _, thread_metadata in pairs(self.threadsMetadata) do
-              if tonumber(thread_metadata.threadId) == -1 then
-                thread_metadata.threadId = created_thread.id
-                thread_metadata.replyTo = resp_comment.id
-                break
-              end
-            end
-          end
 
-          comment_metadata.id = resp_comment.id
-          comment_metadata.savedBody = resp_comment.body
-          if is_live_comment_metadata(self, comment_metadata) then
-            self:update_metadata()
-            if review then
-              review:update_threads(threads)
+            comment_metadata.id = resp_comment.id
+            comment_metadata.savedBody = resp_comment.body
+            if is_live_comment_metadata(self, comment_metadata) then
+              self:update_metadata()
+              if review then
+                review:update_threads(threads)
+              end
+              self:refresh_signs_after_save()
             end
-            self:refresh_signs_after_save()
+            apply_queued_create_body(self, comment_metadata, review, true)
           end
-          apply_queued_create_body(self, comment_metadata, review, true)
+        end,
+        settle_thread_mutation,
+        function(message)
+          if retried_review_id or not is_missing_review_id_error(message, comment_metadata.reviewId) then
+            return false
+          end
+          review.pending_id_needs_validation = true
+          with_pending_review_id(review, comment_metadata, function(replacement_id)
+            comment_metadata.reviewId = replacement_id
+            self:do_add_new_thread(comment_metadata, true)
+          end, function(resolve_error)
+            report_pending_comment_error(self, comment_metadata, resolve_error)
+          end)
+          return true
         end
-      end, settle_thread_mutation)
+      )
     end
   end
 end

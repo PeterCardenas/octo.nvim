@@ -24,6 +24,7 @@ local M = {}
 ---@field replyTo string|{ id: string, url?: string }
 ---@field replyToRest? string
 ---@field reviewId string
+---@field reviewIdNeedsValidation? boolean
 ---@field path string
 ---@field diffSide string
 ---@field snippetStartLine integer
@@ -63,6 +64,7 @@ function CommentMetadata:new(opts)
     replyTo = opts.replyTo,
     replyToRest = opts.replyToRest,
     reviewId = opts.reviewId,
+    reviewIdNeedsValidation = opts.reviewIdNeedsValidation,
     path = opts.path,
     diffSide = opts.diffSide,
     startLine = opts.startLine,

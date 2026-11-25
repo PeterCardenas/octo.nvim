@@ -24,6 +24,7 @@ local ReviewThread = require("octo.reviews.thread").ReviewThread
 ---@field thread_refresh_invalidated boolean
 ---@field thread_refresh_in_flight boolean
 ---@field thread_refresh_error string?
+---@field pending_id_needs_validation? boolean
 ---@field layout Layout
 ---@field pull_request PullRequest
 local Review = {}
@@ -292,11 +293,15 @@ local function get_viewer_pending_review_id(review_nodes)
   end
 end
 
----Check whether this review ID still identifies a pending review.
----@param callback fun(is_pending: boolean): nil
+---Get the current state of this review ID.
+---@param callback fun(state: "PENDING"|"SUBMITTED"|"MISSING"): nil
 ---@param on_error? fun(message: string): nil
-function Review:retrieve_review_pending(callback, on_error)
+function Review:retrieve_review_state(callback, on_error)
   local review_id = self.id
+  if review_id == default_id then
+    callback "MISSING"
+    return
+  end
   gh.api.graphql {
     query = queries.pending_review_status,
     F = { reviewId = review_id },
@@ -304,7 +309,9 @@ function Review:retrieve_review_pending(callback, on_error)
       hostname = self.pull_request.hostname,
       cb = gh.create_callback {
         failure = function(message)
-          if on_error then
+          if message:lower():find("could not resolve to a node", 1, true) then
+            callback "MISSING"
+          elseif on_error then
             on_error(message)
           else
             utils.error(message)
@@ -313,11 +320,26 @@ function Review:retrieve_review_pending(callback, on_error)
         success = function(output)
           local response = vim.json.decode(output)
           local review = vim.tbl_get(response, "data", "node")
-          callback(type(review) == "table" and review.id == review_id and review.state == "PENDING" or false)
+          if type(review) ~= "table" or review.id ~= review_id then
+            callback "MISSING"
+          elseif review.state == "PENDING" then
+            callback "PENDING"
+          else
+            callback "SUBMITTED"
+          end
         end,
       },
     },
   }
+end
+
+---Check whether this review ID still identifies a pending review.
+---@param callback fun(is_pending: boolean): nil
+---@param on_error? fun(message: string): nil
+function Review:retrieve_review_pending(callback, on_error)
+  self:retrieve_review_state(function(state)
+    callback(state == "PENDING")
+  end, on_error)
 end
 
 ---@param callback fun(review_id: string | nil, threads: octo.ReviewThread[]): nil
@@ -335,6 +357,54 @@ function Review:retrieve_pending_state(callback, on_error)
       return
     end
     callback(get_viewer_pending_review_id(pull_request.reviews.nodes), pull_request.reviewThreads.nodes)
+  end, on_error)
+end
+
+---Resolve a stale review ID without creating a review after its layout closes.
+---@param callback fun(review_id: string): nil
+---@param on_error fun(message: string): nil
+function Review:resolve_pending_review(callback, on_error)
+  local layout = self.layout
+  local function use_current_pending_review(allow_create)
+    self:retrieve_pending_state(function(review_id, threads)
+      if review_id then
+        self.id = review_id
+        self.pending_id_needs_validation = false
+        self:update_threads(threads)
+        callback(review_id)
+        return
+      end
+      if not allow_create then
+        on_error "The stored review was submitted and no current pending review exists"
+        return
+      end
+      if not layout or not self:is_loading_layout(layout) then
+        on_error "No pending review found; the originating review layout is no longer open"
+        return
+      end
+      self.id = default_id
+      self:create(function(response)
+        local new_review_id = vim.tbl_get(response, "data", "addPullRequestReview", "pullRequestReview", "id")
+        if type(new_review_id) ~= "string" then
+          on_error "GitHub returned no new pending review ID"
+          return
+        end
+        self.id = new_review_id
+        self.pending_id_needs_validation = false
+        callback(new_review_id)
+      end, on_error, layout, layout.right.commit)
+    end, on_error)
+  end
+
+  self:retrieve_review_state(function(state)
+    if state == "PENDING" then
+      self.pending_id_needs_validation = false
+      callback(self.id --[[@as string]])
+    elseif state == "SUBMITTED" then
+      use_current_pending_review(false)
+    else
+      use_current_pending_review(true)
+    end
   end, on_error)
 end
 
@@ -711,7 +781,7 @@ function Review:refresh_threads_after_mutations()
       return
     end
     self.thread_refresh_error = nil
-    self:update_threads(threads)
+    self:update_threads(threads, false, true)
   end, function(message)
     local invalidated = retry_if_invalidated()
     if not invalidated then
@@ -723,7 +793,8 @@ end
 
 ---@param threads octo.ReviewThread[]
 ---@param seed_during_start? boolean
-function Review:update_threads(threads, seed_during_start)
+---@param authoritative? boolean
+function Review:update_threads(threads, seed_during_start, authoritative)
   local mutation_count = self.thread_mutations_in_flight or 0
   if mutation_count > 0 and not (seed_during_start and mutation_count == 1) then
     return
@@ -753,7 +824,7 @@ function Review:update_threads(threads, seed_during_start)
     end
   end
   self.threads = updated_threads
-  self:reconcile_open_thread_headers()
+  self:reconcile_open_thread_headers(authoritative)
   local layout = self.layout
   if layout and self:is_loading_layout(layout) then
     layout.file_panel:render()
@@ -765,10 +836,85 @@ function Review:update_threads(threads, seed_during_start)
   end
 end
 
-function Review:reconcile_open_thread_headers()
+---@param buffer OctoBuffer
+---@param start_row integer
+---@param end_row integer
+---@return boolean
+local function has_live_draft_in_thread_section(buffer, start_row, end_row)
+  for _, comment in ipairs(buffer.commentsMetadata or {}) do
+    local mark =
+      vim.api.nvim_buf_get_extmark_by_id(buffer.bufnr, constants.OCTO_COMMENT_NS, comment.extmark, { details = true })
+    if not mark[1] or not mark[3] or type(mark[3].end_row) ~= "number" then
+      return true
+    end
+    if mark[1] >= start_row and mark[1] < end_row then
+      local _, _, live_body = utils.get_extmark_region(buffer.bufnr, mark)
+      if
+        tonumber(comment.id) == -1
+        or comment.dirty
+        or comment.creating
+        or comment.updating
+        or comment.queuedBody
+        or type(comment.savedBody) ~= "string"
+        or live_body ~= comment.savedBody
+      then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+---@param buffer OctoBuffer
+---@param mark_id integer
+---@param start_row integer
+---@param end_row integer
+---@param metadata ThreadMetadata
+local function remove_missing_thread_section(buffer, mark_id, start_row, end_row, metadata)
+  if tonumber(metadata.threadId) == -1 or has_live_draft_in_thread_section(buffer, start_row, end_row) then
+    return
+  end
+
+  local removed_comments = {}
+  for _, comment in ipairs(buffer.commentsMetadata or {}) do
+    local mark =
+      vim.api.nvim_buf_get_extmark_by_id(buffer.bufnr, constants.OCTO_COMMENT_NS, comment.extmark, { details = true })
+    if mark[1] and mark[1] >= start_row and mark[1] < end_row then
+      removed_comments[comment.extmark] = true
+      vim.api.nvim_buf_del_extmark(buffer.bufnr, constants.OCTO_COMMENT_NS, comment.extmark)
+      if comment.vtExtmark then
+        vim.api.nvim_buf_del_extmark(buffer.bufnr, constants.OCTO_COMMENT_VT_NS, comment.vtExtmark)
+      end
+    end
+  end
+  local comments = {}
+  for _, comment in ipairs(buffer.commentsMetadata or {}) do
+    if not removed_comments[comment.extmark] then
+      comments[#comments + 1] = comment
+    end
+  end
+  buffer.commentsMetadata = comments
+  vim.api.nvim_buf_del_extmark(buffer.bufnr, constants.OCTO_THREAD_NS, mark_id)
+  buffer.threadsMetadata[tostring(mark_id)] = nil
+  vim.api.nvim_buf_clear_namespace(buffer.bufnr, constants.OCTO_THREAD_HEADER_VT_NS, start_row, end_row)
+  vim.api.nvim_buf_clear_namespace(buffer.bufnr, constants.OCTO_COMMENT_VT_NS, start_row, end_row)
+  vim.api.nvim_buf_clear_namespace(buffer.bufnr, constants.OCTO_REACTIONS_VT_NS, start_row, end_row)
+  vim.api.nvim_buf_clear_namespace(buffer.bufnr, constants.OCTO_DIFFHUNK_VT_NS, start_row, end_row)
+  vim.api.nvim_buf_set_lines(buffer.bufnr, start_row, end_row, false, {})
+end
+
+---@param prune_missing? boolean
+function Review:reconcile_open_thread_headers(prune_missing)
   for bufnr, buffer in pairs(_G.octo_buffers or {}) do
     if (buffer.kind == "reviewthread" or buffer.kind == "pull") and vim.api.nvim_buf_is_valid(bufnr) then
-      for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(bufnr, constants.OCTO_THREAD_NS, 0, -1, {})) do
+      local was_modified = vim.bo[bufnr].modified
+      local pruned_section = false
+      local thread_marks = vim.api.nvim_buf_get_extmarks(bufnr, constants.OCTO_THREAD_NS, 0, -1, { details = true })
+      -- Prune from bottom to top so each splice leaves the remaining rows stable.
+      table.sort(thread_marks, function(left, right)
+        return left[2] > right[2]
+      end)
+      for _, mark in ipairs(thread_marks) do
         local metadata = (buffer.threadsMetadata or {})[tostring(mark[1])]
         local thread = metadata and self.threads[tostring(metadata.threadId)]
         if thread then
@@ -784,7 +930,13 @@ function Review:reconcile_open_thread_headers()
             resolvedBy = thread.resolvedBy,
             subjectType = thread.subjectType,
           }, mark[2])
+        elseif prune_missing and metadata and mark[4] and type(mark[4].end_row) == "number" then
+          remove_missing_thread_section(buffer, mark[1], mark[2], mark[4].end_row, metadata)
+          pruned_section = true
         end
+      end
+      if pruned_section then
+        vim.bo[bufnr].modified = was_modified
       end
     end
   end

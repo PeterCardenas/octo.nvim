@@ -26,6 +26,7 @@ local vim = vim
 OctoLastCmdOpts = nil
 
 local M = {}
+local review_thread_resolution_queues = {}
 
 -- Helper function to extract hostname from octo:// buffer URL
 ---@param review Review?
@@ -1971,22 +1972,10 @@ function M.delete_comment()
                 and tostring(comment.reviewId) == tostring(review.id)
 
               if deleted_pending_comment then
-                review:retrieve_review_pending(function(is_pending)
-                  if is_pending then
-                    if comment.id == -1 and vim.tbl_contains(buffer.commentsMetadata, comment) then
-                      comment.reviewId = review.id
-                    end
-                    return
-                  end
-
-                  review.id = -1
-                  review:create(function(response)
-                    review.id = response.data.addPullRequestReview.pullRequestReview.id
-                    if comment.id == -1 and vim.tbl_contains(buffer.commentsMetadata, comment) then
-                      comment.reviewId = review.id
-                    end
-                  end)
-                end)
+                review.pending_id_needs_validation = true
+                if comment.id == -1 and vim.tbl_contains(buffer.commentsMetadata, comment) then
+                  comment.reviewIdNeedsValidation = true
+                end
               end
 
               if thread_was_deleted then
@@ -2108,6 +2097,41 @@ local function update_review_thread_header(buffer, thread, thread_id, review)
   end
 end
 
+---@param thread_id string
+---@param operation fun(done: fun(): nil): nil
+local function enqueue_thread_resolution(thread_id, operation)
+  local key = tostring(thread_id)
+  local queue = review_thread_resolution_queues[key]
+  if not queue then
+    queue = { operations = {}, running = false }
+    review_thread_resolution_queues[key] = queue
+  end
+  table.insert(queue.operations, operation)
+  if queue.running then
+    return
+  end
+
+  local function run_next()
+    local next_operation = table.remove(queue.operations, 1)
+    if not next_operation then
+      queue.running = false
+      review_thread_resolution_queues[key] = nil
+      return
+    end
+    local done_called = false
+    next_operation(function()
+      if done_called then
+        return
+      end
+      done_called = true
+      run_next()
+    end)
+  end
+
+  queue.running = true
+  run_next()
+end
+
 local function update_thread_resolution(command_name, response_key, resolved)
   local buffer = utils.get_current_buffer()
   if not buffer then
@@ -2121,36 +2145,38 @@ local function update_thread_resolution(command_name, response_key, resolved)
 
   local thread_id = thread_metadata.threadId
   local originating_review = reviews.get_current_review()
-  local query = graphql(command_name, thread_id)
-  local settle_thread_mutation = begin_review_thread_mutation(originating_review)
-  gh.api.graphql {
-    f = { query = query },
-    opts = {
-      cb = gh.create_callback {
-        success = function(output)
-          local success, err = pcall(function()
-            local response = vim.json.decode(output)
-            local thread = response.data[response_key].thread
-            if thread.isResolved == resolved then
+  enqueue_thread_resolution(thread_id, function(done)
+    local query = graphql(command_name, thread_id)
+    local settle_thread_mutation = begin_review_thread_mutation(originating_review)
+    local function finish()
+      if settle_thread_mutation then
+        settle_thread_mutation()
+      end
+      done()
+    end
+    gh.api.graphql {
+      f = { query = query },
+      opts = {
+        cb = gh.create_callback {
+          success = function(output)
+            local success, err = pcall(function()
+              local response = vim.json.decode(output)
+              local thread = response.data[response_key].thread
               update_review_thread_header(buffer, thread, thread_id, originating_review)
+            end)
+            finish()
+            if not success then
+              error(err)
             end
-          end)
-          if settle_thread_mutation then
-            settle_thread_mutation()
-          end
-          if not success then
-            error(err)
-          end
-        end,
-        failure = function(message)
-          if settle_thread_mutation then
-            settle_thread_mutation()
-          end
-          utils.error(message)
-        end,
+          end,
+          failure = function(message)
+            finish()
+            utils.error(message)
+          end,
+        },
       },
-    },
-  }
+    }
+  end)
 end
 
 function M.resolve_thread()

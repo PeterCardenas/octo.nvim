@@ -2294,7 +2294,7 @@ function M.write_review_thread_header(bufnr, opts, line)
     -- )
     --vim.list_extend(header_vt, resolved_bubble)
     vim.list_extend(header_vt, { { conf.resolved_icon, "OctoGreen" } })
-    if opts.resolvedBy then
+    if type(opts.resolvedBy) == "table" then
       vim.list_extend(
         header_vt,
         { { " [Resolved by: ", "OctoSymbol" }, { opts.resolvedBy.login, "OctoDetailsLabel" }, { "] ", "OctoSymbol" } }

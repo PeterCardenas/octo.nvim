@@ -271,7 +271,7 @@ describe("Reviews module:", function()
     assert.matches("revision changed", error_message)
   end)
 
-  it("checks pending-review existence by the authoritative review ID", function()
+  it("distinguishes a missing review from a submitted review by the authoritative ID", function()
     local review = reviews.Review:new {
       hostname = "github.enterprise.internal",
       owner = "owner",
@@ -285,21 +285,167 @@ describe("Reviews module:", function()
     gh.api.graphql = function(request)
       requests[#requests + 1] = request
     end
-    local results = {}
+    local states = {}
 
-    review:retrieve_review_pending(function(is_pending)
-      results[#results + 1] = is_pending
+    review:retrieve_review_state(function(state)
+      states[#states + 1] = state
     end)
     requests[1].opts.cb(vim.json.encode { data = { node = { id = "pending-review-id", state = "PENDING" } } }, nil, 0)
-    review:retrieve_review_pending(function(is_pending)
-      results[#results + 1] = is_pending
+    review:retrieve_review_state(function(state)
+      states[#states + 1] = state
     end)
-    requests[2].opts.cb(vim.json.encode { data = { node = vim.NIL } }, nil, 0)
+    requests[2].opts.cb(vim.json.encode { data = { node = { id = "pending-review-id", state = "COMMENTED" } } }, nil, 0)
+    review:retrieve_review_state(function(state)
+      states[#states + 1] = state
+    end)
+    requests[3].opts.cb(vim.json.encode { data = { node = { id = "pending-review-id", state = "APPROVED" } } }, nil, 0)
+    review:retrieve_review_state(function(state)
+      states[#states + 1] = state
+    end)
+    requests[4].opts.cb(vim.json.encode { data = { node = vim.NIL } }, nil, 0)
 
-    assert.are.equal(2, #requests)
+    assert.are.equal(4, #requests)
     assert.is_truthy(requests[1].query:find("node(id: $reviewId)", 1, true))
     assert.are.equal("pending-review-id", requests[1].F.reviewId)
-    assert.are.same({ true, false }, results)
+    assert.are.same({ "PENDING", "SUBMITTED", "SUBMITTED", "MISSING" }, states)
+  end)
+
+  it("creates a replacement pending review only when a missing review is saved in its live layout", function()
+    local review = reviews.Review:new {
+      id = "pull-request-id",
+      hostname = "github.enterprise.internal",
+      owner = "owner",
+      name = "repo",
+      number = 17,
+      base_oid = "base",
+      head_oid = "head",
+    }
+    review.id = "deleted-review-id"
+    local layout = {
+      right = { commit = "head" },
+      is_live = function(self)
+        return not self.closed
+      end,
+    }
+    review.layout = layout
+    review.update_threads = function() end
+    review.populate_threads = function(_, callback)
+      callback {
+        data = {
+          repository = {
+            pullRequest = {
+              baseRefOid = "base",
+              headRefOid = "head",
+              reviewThreads = { nodes = {} },
+            },
+          },
+        },
+      }
+    end
+    local requests = {}
+    gh.api.graphql = function(request)
+      requests[#requests + 1] = request
+    end
+    local resolved_id
+
+    review:resolve_pending_review(function(review_id)
+      resolved_id = review_id
+    end, function(message)
+      error(message)
+    end)
+    requests[1].opts.cb(vim.json.encode { data = { node = vim.NIL } }, nil, 0)
+    assert.are.equal(2, #requests)
+    assert.is_truthy(requests[2].query:find("reviews(first: 100, states: PENDING)", 1, true))
+    requests[2].opts.cb(
+      vim.json.encode {
+        data = {
+          repository = {
+            pullRequest = {
+              baseRefOid = "base",
+              headRefOid = "head",
+              reviews = { nodes = {} },
+              reviewThreads = { nodes = {} },
+            },
+          },
+        },
+      },
+      nil,
+      0
+    )
+    assert.are.equal(3, #requests)
+    requests[3].opts.cb(
+      vim.json.encode {
+        data = { addPullRequestReview = { pullRequestReview = { id = "replacement-review-id" } } },
+      },
+      nil,
+      0
+    )
+
+    assert.are.equal("replacement-review-id", resolved_id)
+    assert.are.equal("replacement-review-id", review.id)
+  end)
+
+  it("does not create a review when a delayed status lookup finds a submitted review", function()
+    local review = reviews.Review:new {
+      owner = "owner",
+      name = "repo",
+      number = 17,
+      base_oid = "base",
+      head_oid = "head",
+    }
+    review.id = "submitted-review-id"
+    local layout = {
+      right = { commit = "head" },
+      closed = false,
+      is_live = function(self)
+        return not self.closed
+      end,
+    }
+    review.layout = layout
+    review.populate_threads = function()
+      error "submitted reviews must not start a replacement"
+    end
+    local requests = {}
+    gh.api.graphql = function(request)
+      requests[#requests + 1] = request
+    end
+    local errors = {}
+    utils.error = function(message)
+      errors[#errors + 1] = message
+    end
+
+    review:resolve_pending_review(function()
+      error "submitted review must not be reused"
+    end, function(message)
+      errors[#errors + 1] = message
+    end)
+    layout.closed = true
+    requests[1].opts.cb(
+      vim.json.encode { data = { node = { id = "submitted-review-id", state = "COMMENTED" } } },
+      nil,
+      0
+    )
+    assert.are.equal(2, #requests)
+    requests[2].opts.cb(
+      vim.json.encode {
+        data = {
+          repository = {
+            pullRequest = {
+              baseRefOid = "base",
+              headRefOid = "head",
+              reviews = { nodes = {} },
+              reviewThreads = { nodes = {} },
+            },
+          },
+        },
+      },
+      nil,
+      0
+    )
+
+    assert.are.equal(2, #requests)
+    assert.are.equal(1, #errors)
+    assert.is_truthy(errors[1]:find("was submitted", 1, true))
   end)
 
   it("carries the pull request host through review-thread queries", function()
