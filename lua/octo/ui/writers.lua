@@ -3681,11 +3681,17 @@ function M.build_label_event_chunks(items, viewer)
     for _, label in pairs(events.added) do
       table.insert(added_list, label)
     end
+    table.sort(added_list, function(left, right)
+      return left.name > right.name
+    end)
     ---@type octo.fragments.Label[]
     local removed_list = {}
     for _, label in pairs(events.removed) do
       table.insert(removed_list, label)
     end
+    table.sort(removed_list, function(left, right)
+      return left.name > right.name
+    end)
 
     local has_added = #added_list > 0
     local has_removed = #removed_list > 0

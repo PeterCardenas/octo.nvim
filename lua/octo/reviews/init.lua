@@ -6,6 +6,8 @@ local queries = require "octo.gh.queries"
 local graphql = require "octo.gh.graphql"
 local thread_panel = require "octo.reviews.thread-panel"
 local window = require "octo.ui.window"
+local writers = require "octo.ui.writers"
+local constants = require "octo.constants"
 local utils = require "octo.utils"
 local ReviewThread = require("octo.reviews.thread").ReviewThread
 
@@ -21,6 +23,7 @@ local ReviewThread = require("octo.reviews.thread").ReviewThread
 ---@field thread_refresh_needed boolean
 ---@field thread_refresh_invalidated boolean
 ---@field thread_refresh_in_flight boolean
+---@field thread_refresh_error string?
 ---@field layout Layout
 ---@field pull_request PullRequest
 local Review = {}
@@ -48,6 +51,7 @@ function Review:new(pull_request)
     thread_refresh_needed = false,
     thread_refresh_invalidated = false,
     thread_refresh_in_flight = false,
+    thread_refresh_error = nil,
   }
   setmetatable(this, self)
   return this
@@ -176,7 +180,7 @@ function Review:start()
     self.id = resp.data.addPullRequestReview.pullRequestReview.id
     require("octo.reviews").close_browse_reviews_for_pull_request(self.pull_request)
     local threads = resp.data.addPullRequestReview.pullRequestReview.pullRequest.reviewThreads.nodes
-    self:update_threads(threads)
+    self:update_threads(threads, false, true)
   end, function(message)
     self:fail_loading(layout, "Failed to start review: " .. message)
   end, layout, commit_oid)
@@ -601,27 +605,34 @@ function Review:refresh_threads_after_mutations()
     if (self.thread_mutations_in_flight or 0) > 0 or invalidated then
       return
     end
-    local threads = vim.tbl_get(response, "data", "repository", "pullRequest", "reviewThreads", "nodes")
+    local connection = vim.tbl_get(response, "data", "repository", "pullRequest", "reviewThreads")
+    local threads = type(connection) == "table" and connection.nodes or nil
     if type(threads) ~= "table" then
-      utils.error "GitHub returned no review threads after comment mutation"
+      self.thread_refresh_error = "GitHub returned no review threads after comment mutation"
+      utils.error(self.thread_refresh_error)
       return
     end
-    self:update_threads(threads)
+    self.thread_refresh_error = nil
+    self:update_threads(threads, connection.pageInfo and connection.pageInfo.hasPreviousPage == true)
   end, function(message)
     local invalidated = retry_if_invalidated()
     if not invalidated then
+      self.thread_refresh_error = message
       utils.error("Failed to refresh review threads: " .. message)
     end
   end)
 end
 
 ---@param threads octo.ReviewThread[]
-function Review:update_threads(threads)
-  if (self.thread_mutations_in_flight or 0) > 0 then
+---@param preserve_unseen? boolean
+---@param seed_during_start? boolean
+function Review:update_threads(threads, preserve_unseen, seed_during_start)
+  local mutation_count = self.thread_mutations_in_flight or 0
+  if mutation_count > 0 and not (seed_during_start and mutation_count == 1) then
     return
   end
 
-  local updated_threads = {}
+  local updated_threads = preserve_unseen and vim.deepcopy(self.threads) or {}
   for _, thread in ipairs(threads) do
     if thread.subjectType == "FILE" then
       -- File-level threads have no meaningful line numbers.
@@ -644,7 +655,14 @@ function Review:update_threads(threads)
       updated_threads[tostring(thread.id)] = thread
     end
   end
-  self.threads = updated_threads
+  if preserve_unseen then
+    for thread_id, thread in pairs(updated_threads) do
+      self.threads[thread_id] = thread
+    end
+  else
+    self.threads = updated_threads
+  end
+  self:reconcile_open_thread_headers()
   local layout = self.layout
   if layout and self:is_loading_layout(layout) then
     layout.file_panel:render()
@@ -652,6 +670,31 @@ function Review:update_threads(threads)
     local file = layout:get_current_file()
     if file and file:is_ready_to_render() then
       file:place_signs(self)
+    end
+  end
+end
+
+function Review:reconcile_open_thread_headers()
+  for bufnr, buffer in pairs(_G.octo_buffers or {}) do
+    if buffer.kind == "reviewthread" and vim.api.nvim_buf_is_valid(bufnr) then
+      for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(bufnr, constants.OCTO_THREAD_NS, 0, -1, {})) do
+        local metadata = (buffer.threadsMetadata or {})[tostring(mark[1])]
+        local thread = metadata and self.threads[tostring(metadata.threadId)]
+        if thread then
+          local first_comment = thread.comments.nodes[1]
+          local commit = first_comment and first_comment.originalCommit
+          writers.write_review_thread_header(bufnr, {
+            path = thread.path,
+            start_line = thread.originalStartLine ~= vim.NIL and thread.originalStartLine or thread.originalLine,
+            end_line = thread.originalLine,
+            commit = commit and commit.abbreviatedOid or "",
+            isOutdated = thread.isOutdated,
+            isResolved = thread.isResolved,
+            resolvedBy = thread.resolvedBy,
+            subjectType = thread.subjectType,
+          }, mark[2])
+        end
+      end
     end
   end
 end
@@ -950,7 +993,7 @@ M.reviews = {}
 M.Review = Review
 
 ---@class octo.ReviewTarget
----@field id string
+---@field id? string
 ---@field repo string
 ---@field number integer
 
@@ -1192,6 +1235,14 @@ function M.get_current_review()
   end
 
   local buffer = utils.get_current_buffer()
+  if buffer and buffer:isReviewThread() and buffer.repo and buffer.number then
+    local review, duplicate_reviews = get_review_for_target { repo = buffer.repo, number = buffer.number }
+    if duplicate_reviews then
+      return
+    end
+    return review
+  end
+
   if buffer and buffer:isPullRequest() then
     local review, duplicate_reviews = get_review_for_pull_request_buffer(buffer)
     if duplicate_reviews then

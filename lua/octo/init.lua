@@ -1130,6 +1130,7 @@ function M.load_pull_diff(repo, number, hostname, cb, on_error, auth_context, on
             elseif not is_retry and attempt == 1 then
               fingerprint = ""
               initial_fingerprint_settled = true
+              request_diff()
             else
               fail_request(stderr)
             end
@@ -1165,6 +1166,8 @@ function M.load_pull_diff(repo, number, hostname, cb, on_error, auth_context, on
                 else
                   finish(false)
                 end
+              else
+                request_diff()
               end
             end
           end,
@@ -1222,9 +1225,18 @@ function M.load_pull_diff(repo, number, hostname, cb, on_error, auth_context, on
     if settled then
       return
     end
+    local base_oid, head_oid = fingerprint:match "^(.-)%.%.%.(.+)$"
+    local endpoint, format
+    if base_oid and head_oid then
+      endpoint = "/repos/{repo}/compare/{base}...{head}"
+      format = { repo = repo, base = base_oid, head = head_oid }
+    else
+      endpoint = "/repos/{repo}/pulls/{number}"
+      format = { repo = repo, number = number }
+    end
     gh.api.get {
-      "/repos/{repo}/pulls/{number}",
-      format = { repo = repo, number = number },
+      endpoint,
+      format = format,
       opts = {
         headers = { headers.diff },
         hostname = hostname,
@@ -1249,7 +1261,7 @@ function M.load_pull_diff(repo, number, hostname, cb, on_error, auth_context, on
           end
           cb(latest_diff)
           if fingerprint == "" then
-            finish(false)
+            finish_unverified()
           else
             verify_diff()
           end
@@ -1259,7 +1271,6 @@ function M.load_pull_diff(repo, number, hostname, cb, on_error, auth_context, on
   end
 
   request_fingerprint(false)
-  request_diff()
 end
 
 ---@param obj table

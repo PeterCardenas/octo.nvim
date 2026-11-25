@@ -1541,7 +1541,7 @@ function OctoBuffer:render_signs()
   for _, comment_metadata in ipairs(comments_metadata) do
     metadata = comment_metadata
     if metadata then
-      if metadata.dirty then
+      if metadata.dirty or metadata.creating or metadata.updating or metadata.queuedBody then
         issue_dirty = true
       end
       signs.place_signs(self.bufnr, metadata.startLine, metadata.endLine, metadata.dirty)

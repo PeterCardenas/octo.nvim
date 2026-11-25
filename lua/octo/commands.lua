@@ -1636,10 +1636,23 @@ function M.delete_comment()
       return false
     end
     local _, _, live_body = utils.get_extmark_region(buffer.bufnr, mark)
+    local converted_to_draft = false
     if type(live_body) == "string" and live_body ~= confirmed_body then
       comment.body = live_body
+      if tonumber(comment.id) ~= -1 and not utils.is_blank(live_body) then
+        converted_to_draft = true
+        comment.id = -1
+        comment.savedBody = ""
+        comment.creating = nil
+        comment.updating = nil
+        comment.queuedBody = nil
+      end
       comment.dirty = true
       vim.bo[buffer.bufnr].modified = true
+    end
+
+    if converted_to_draft then
+      return true
     end
 
     if

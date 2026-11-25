@@ -78,6 +78,17 @@ describe("Label Events", function()
     end
   end)
 
+  it("renders label names in a deterministic order", function()
+    local events = {
+      make_labeled_event("alice", "refactor", "c5def5"),
+      make_labeled_event("alice", "terminal", "c7def8"),
+    }
+
+    local text = chunks_to_text(build_label_event_chunks(events, "viewer")[1]:build())
+
+    assert.is_true(text:find("terminal", 1, true) < text:find("refactor", 1, true))
+  end)
+
   describe("deduplication", function()
     it("should deduplicate identical labeled events by same actor", function()
       local events = {

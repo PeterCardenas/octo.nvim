@@ -544,8 +544,8 @@ describe("Octo module:", function()
     octo.load_buffer { bufnr = bufnr }
 
     assert.are.same({ owner = "owner", name = "repo", number = 7 }, graphql_opts.F)
-    assert.are.same("/repos/{repo}/pulls/{number}", get_opts[1])
-    assert.are.same({ repo = "owner/repo", number = 7 }, get_opts.format)
+    assert.are.same("/repos/{repo}/compare/{base}...{head}", get_opts[1])
+    assert.are.same({ repo = "owner/repo", base = "base", head = "head" }, get_opts.format)
     assert.are.same("base...head", _G.octo_buffers[bufnr]:get_diff_fingerprint())
     assert.are.same("diff", vim.bo[bufnr].filetype)
     assert.are.same(false, vim.bo[bufnr].modifiable)
@@ -1338,22 +1338,16 @@ describe("Octo module:", function()
     assert.are.same(1, #warnings)
   end)
 
-  it("starts the PR fingerprint and diff together, then verifies the revision", function()
-    local requests = {}
+  it("fetches an immutable compare diff for the fingerprint observed before the request", function()
     local diff_request
     local fingerprint_requests = {}
     local painted = {}
     local settled
     gh.api.get = function(opts)
-      requests[#requests + 1] = "diff"
       diff_request = opts
-      assert.are.same("/repos/{repo}/pulls/{number}", opts[1])
     end
     gh.api.graphql = function(opts)
-      requests[#requests + 1] = "fingerprint"
       fingerprint_requests[#fingerprint_requests + 1] = opts
-      assert.is_string(opts.query)
-      assert.matches("baseRefOid", opts.query)
     end
 
     octo.load_pull_diff(
@@ -1370,11 +1364,8 @@ describe("Octo module:", function()
       end
     )
 
-    assert.are.same({ "fingerprint", "diff" }, requests)
-    assert.is_table(diff_request)
-    diff_request.opts.cb("diff data", nil, 0)
-    assert.are.same({ "fingerprint", "diff" }, requests)
-    assert.are.same(0, #painted)
+    assert.are.same(1, #fingerprint_requests)
+    assert.is_nil(diff_request, "REST must not start before the revision is known")
     fingerprint_requests[1].opts.cb(
       vim.json.encode {
         data = {
@@ -1382,8 +1373,8 @@ describe("Octo module:", function()
             pullRequest = {
               title = "Pull diff title",
               updatedAt = "2026-07-02T00:00:00Z",
-              baseRefOid = "base",
-              headRefOid = "head",
+              baseRefOid = "base-b",
+              headRefOid = "head-b",
             },
           },
         },
@@ -1391,23 +1382,27 @@ describe("Octo module:", function()
       nil,
       0
     )
+
+    assert.is_table(diff_request)
+    assert.are.same("/repos/{repo}/compare/{base}...{head}", diff_request[1])
+    assert.are.same({ repo = "owner/repo", base = "base-b", head = "head-b" }, diff_request.format)
+    diff_request.opts.cb("diff captured for the immutable B comparison", nil, 0)
     assert.are.same(1, #painted)
-    assert.are.same("diff data", painted[1].diff)
     assert.are.same("Pull diff title", painted[1].title)
-    assert.are.same({ "fingerprint", "diff", "fingerprint" }, requests)
+    assert.are.same(2, #fingerprint_requests)
     fingerprint_requests[2].opts.cb(
       vim.json.encode {
-        data = { repository = { pullRequest = { baseRefOid = "base", headRefOid = "head" } } },
+        data = { repository = { pullRequest = { baseRefOid = "base-b", headRefOid = "head-b" } } },
       },
       nil,
       0
     )
 
-    assert.are.same("base...head", settled.obj.diffFingerprint)
+    assert.are.same("base-b...head-b", settled.obj.diffFingerprint)
     assert.is_true(settled.verified)
   end)
 
-  it("paints the concurrent diff without caching when its initial fingerprint lookup fails", function()
+  it("paints the diff without caching when its initial fingerprint lookup fails", function()
     local fingerprint_request
     local diff_request
     local warnings = {}
@@ -1439,9 +1434,10 @@ describe("Octo module:", function()
         settled = { obj = obj, verified = verified }
       end
     )
-    diff_request.opts.cb("diff data", nil, 0)
-    assert.is_nil(painted)
+    assert.is_nil(diff_request)
     fingerprint_request.opts.cb("", "fingerprint unavailable", 1)
+    assert.is_not_nil(diff_request)
+    diff_request.opts.cb("diff data", nil, 0)
 
     assert.are.same("diff data", painted.diff)
     assert.is_nil(painted.diffFingerprint)

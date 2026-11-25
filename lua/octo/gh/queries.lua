@@ -82,7 +82,7 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
     pullRequest(number: $number) {
       baseRefOid
       headRefOid
-      reviewThreads(last:80) {
+      reviewThreads(last:100) {
         nodes {
           ...ReviewThreadInformationFragment
           comments(first: 100, after: $endCursor) {
@@ -94,6 +94,9 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
               endCursor
             }
           }
+        }
+        pageInfo {
+          hasPreviousPage
         }
       }
     }

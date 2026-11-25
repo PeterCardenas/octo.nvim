@@ -930,10 +930,20 @@ describe("adding a top-level comment", function()
 
     buffer:update_metadata()
     assert.is_true(vim.tbl_contains(buffer.commentsMetadata, comment))
+    assert.are.equal(-1, comment.id)
     assert.are.equal("typed after confirmation", comment.body)
-    assert.are.equal(original_body, comment.savedBody)
+    assert.are.equal("", comment.savedBody)
     assert.is_true(comment.dirty)
     assert.is_true(vim.bo[bufnr].modified)
+
+    local create_request
+    require("octo.gh").api.graphql = function(value)
+      create_request = value
+    end
+    buffer:save()
+    assert.is_not_nil(create_request)
+    assert.is_truthy(create_request.f.query:find("addComment", 1, true))
+    assert.is_nil(create_request.f.query:find("updateIssueComment", 1, true))
   end)
 
   it("deletes the saved comment at its live extmark after a newer draft is inserted", function()
@@ -1686,6 +1696,22 @@ describe("adding a top-level comment", function()
 
     assert.are.equal(0, review_b.update_calls)
     assert.is_not_nil(review_b.threads["pr-b-thread"])
+  end)
+
+  it("keeps the buffer modified during create or update after a TextChanged sign pass", function()
+    local comment = buffer.commentsMetadata[2]
+    comment.savedBody = comment.body
+    require("octo.autocmds").update_signs(bufnr)
+
+    for _, state in ipairs { "creating", "updating" } do
+      comment.creating = state == "creating" or nil
+      comment.updating = state == "updating" or nil
+      comment.queuedBody = nil
+      vim.bo[bufnr].modified = true
+      vim.api.nvim_exec_autocmds("TextChanged", { buffer = bufnr })
+      assert.is_false(comment.dirty)
+      assert.is_true(vim.bo[bufnr].modified, state .. " must keep the buffer modified")
+    end
   end)
 
   it("keeps an unsaved body modified after queued updates settle", function()
@@ -2811,6 +2837,135 @@ describe("adding a top-level comment", function()
       assert.are.equal(target_row, updated_target_row)
     end)
   end
+
+  it("reconciles open thread headers from the authoritative map after opposite callbacks settle", function()
+    local writers = require "octo.ui.writers"
+    local Review = require("octo.reviews").Review
+
+    local function make_thread()
+      return {
+        id = "thread-resolution-order",
+        path = "resolution.lua",
+        diffSide = "RIGHT",
+        subjectType = "LINE",
+        originalLine = 12,
+        originalStartLine = 12,
+        line = 12,
+        startLine = 12,
+        isOutdated = false,
+        isResolved = false,
+        resolvedBy = vim.NIL,
+        isCollapsed = false,
+        comments = {
+          nodes = {
+            {
+              id = "resolution-comment",
+              body = "thread comment",
+              diffHunk = "@@ -12,1 +12,1 @@\n-old\n+new",
+              createdAt = "2026-01-01T00:00:00Z",
+              lastEditedAt = vim.NIL,
+              author = { login = "author" },
+              viewerDidAuthor = true,
+              viewerCanUpdate = true,
+              viewerCanDelete = true,
+              state = "SUBMITTED",
+              reactionGroups = {},
+              originalCommit = { abbreviatedOid = "abcdef" },
+              pullRequestReview = { id = "submitted-review" },
+              path = "resolution.lua",
+              diffSide = "RIGHT",
+            },
+          },
+        },
+      }
+    end
+
+    for _, resolve_first in ipairs { true, false } do
+      buffer:clear()
+      buffer.commentsMetadata = {}
+      buffer.threadsMetadata = {}
+      buffer.ready = true
+      buffer.kind = "reviewthread"
+      vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "" })
+      local thread = make_thread()
+      writers.write_threads(bufnr, { thread })
+      local review = Review:new {
+        pull_request = { id = "pr", repo = "owner/repo", owner = "owner", name = "repo", number = 17 },
+      }
+      review.id = "pending-review"
+      review.threads[thread.id] = thread
+      local refresh_callback
+      review.populate_threads = function(_, callback)
+        refresh_callback = callback
+      end
+      require("octo.reviews").get_current_review = function()
+        return review
+      end
+      local requests = {}
+      require("octo.gh").api.graphql = function(request)
+        requests[#requests + 1] = request
+      end
+
+      local thread_mark = vim.api.nvim_buf_get_extmarks(bufnr, constants.OCTO_THREAD_NS, 0, -1, {})[1]
+      vim.api.nvim_win_set_cursor(0, { thread_mark[2] + 1, 0 })
+      require("octo.commands").resolve_thread()
+      require("octo.commands").unresolve_thread()
+      assert.are.equal(2, #requests)
+
+      local function deliver(request, resolved, response_key)
+        local response_thread = vim.deepcopy(thread)
+        response_thread.isResolved = resolved
+        response_thread.resolvedBy = resolved and { login = "reviewer" } or vim.NIL
+        request.opts.cb(
+          vim.json.encode {
+            data = {
+              [response_key] = {
+                thread = {
+                  path = response_thread.path,
+                  originalLine = response_thread.originalLine,
+                  originalStartLine = response_thread.originalStartLine,
+                  isOutdated = false,
+                  isResolved = resolved,
+                  subjectType = response_thread.subjectType,
+                  pullRequest = { reviewThreads = { nodes = { response_thread } } },
+                },
+              },
+            },
+          },
+          nil
+        )
+      end
+
+      if resolve_first then
+        deliver(requests[1], true, "resolveReviewThread")
+        deliver(requests[2], false, "unresolveReviewThread")
+      else
+        deliver(requests[2], false, "unresolveReviewThread")
+        deliver(requests[1], true, "resolveReviewThread")
+      end
+      assert.is_function(refresh_callback)
+      local authoritative_thread = vim.deepcopy(thread)
+      authoritative_thread.isResolved = false
+      refresh_callback {
+        data = {
+          repository = {
+            pullRequest = { reviewThreads = { nodes = { authoritative_thread } } },
+          },
+        },
+      }
+
+      local headers =
+        vim.api.nvim_buf_get_extmarks(bufnr, constants.OCTO_THREAD_HEADER_VT_NS, 0, -1, { details = true })
+      local rendered_header = table.concat(
+        vim.tbl_map(function(chunk)
+          return chunk[1]
+        end, headers[1][4].virt_text),
+        ""
+      )
+      assert.is_nil(rendered_header:find("Resolved by", 1, true))
+      assert.is_nil(rendered_header:find("✓", 1, true))
+    end
+  end)
 
   it("keeps other overlapping threads and unsaved edits in a shared pane after deleting one thread", function()
     local writers = require "octo.ui.writers"

@@ -470,6 +470,134 @@ describe("Reviews module:", function()
     }
   end
 
+  it("retains all 90 review threads returned by the refresh query", function()
+    local review = reviews.Review:new {
+      id = "pr_1",
+      repo = "owner/repo",
+      owner = "owner",
+      name = "repo",
+      number = 1,
+    }
+    local threads = {}
+    for index = 1, 90 do
+      local thread = vim.deepcopy(make_thread())
+      thread.id = "thread_" .. index
+      threads[index] = thread
+    end
+    review.populate_threads = function(_, callback)
+      callback {
+        data = {
+          repository = {
+            pullRequest = {
+              reviewThreads = { nodes = threads, pageInfo = { hasPreviousPage = false } },
+            },
+          },
+        },
+      }
+    end
+
+    review:refresh_threads_after_mutations()
+
+    eq(90, vim.tbl_count(review.threads))
+    eq("thread_1", review.threads.thread_1.id)
+    eq("thread_90", review.threads.thread_90.id)
+    assert.matches("reviewThreads%(last:100%)", require("octo.gh.queries").review_threads)
+  end)
+
+  it("merges unseen threads when the bounded refresh page has older results", function()
+    local review = reviews.Review:new {
+      id = "pr_1",
+      repo = "owner/repo",
+      owner = "owner",
+      name = "repo",
+      number = 1,
+    }
+    local old_thread = vim.deepcopy(make_thread())
+    old_thread.id = "thread_before_page"
+    review.threads[old_thread.id] = old_thread
+    local threads = {}
+    for index = 1, 100 do
+      local thread = vim.deepcopy(make_thread())
+      thread.id = "thread_page_" .. index
+      threads[index] = thread
+    end
+    review.populate_threads = function(_, callback)
+      callback {
+        data = {
+          repository = {
+            pullRequest = {
+              reviewThreads = { nodes = threads, pageInfo = { hasPreviousPage = true } },
+            },
+          },
+        },
+      }
+    end
+
+    review:refresh_threads_after_mutations()
+
+    eq(old_thread, review.threads.thread_before_page)
+    eq(100, vim.tbl_count(review.threads) - 1)
+  end)
+
+  it("keeps the successful start-review snapshot when the follow-up read fails", function()
+    local flow = make_review_flow()
+    local existing_thread = vim.deepcopy(make_thread())
+    existing_thread.id = "existing-thread"
+    local preflight_callback
+    local refresh_error
+    local populate_calls = 0
+    flow.review.populate_threads = function(_, callback, on_error)
+      populate_calls = populate_calls + 1
+      if populate_calls == 1 then
+        preflight_callback = callback
+      else
+        refresh_error = on_error
+      end
+    end
+    local start_request
+    gh.api.graphql = function(request)
+      start_request = request
+    end
+    local errors = {}
+    utils.error = function(message)
+      errors[#errors + 1] = message
+    end
+
+    flow.review:start()
+    preflight_callback {
+      data = {
+        repository = {
+          pullRequest = {
+            baseRefOid = "base",
+            headRefOid = "head",
+            reviewThreads = { nodes = { existing_thread } },
+          },
+        },
+      },
+    }
+    start_request.opts.cb(
+      vim.json.encode {
+        data = {
+          addPullRequestReview = {
+            pullRequestReview = {
+              id = "pending-review",
+              pullRequest = { reviewThreads = { nodes = { existing_thread } } },
+            },
+          },
+        },
+      },
+      nil,
+      0
+    )
+    assert.is_function(refresh_error)
+    refresh_error "temporary network failure"
+
+    eq("pending-review", flow.review.id)
+    eq(existing_thread, flow.review.threads[existing_thread.id])
+    eq("temporary network failure", flow.review.thread_refresh_error)
+    assert.matches("Failed to refresh review threads", errors[#errors])
+  end)
+
   local function make_file()
     return {
       path = "file.lua",
@@ -598,6 +726,35 @@ describe("Reviews module:", function()
     eq(0, #layout.files)
     eq(0, layout.updates or 0)
     eq(nil, layout.closed)
+  end)
+
+  it("captures a reviewthread from its PR instead of the active tab review", function()
+    local original_get_current_buffer = utils.get_current_buffer
+    local review_a = {
+      pull_request = { id = "pr-a", repo = "owner/repo-a", number = 10 },
+      id = "review-a",
+    }
+    local review_b = {
+      pull_request = { id = "pr-b", repo = "owner/repo-b", number = 20 },
+      id = "review-b",
+    }
+    reviews.reviews[tostring(vim.api.nvim_get_current_tabpage())] = review_a
+    vim.cmd "tabnew"
+    reviews.reviews[tostring(vim.api.nvim_get_current_tabpage())] = review_b
+    utils.get_current_buffer = function()
+      return {
+        repo = "owner/repo-a",
+        number = 10,
+        isReviewThread = function()
+          return true
+        end,
+      }
+    end
+
+    local captured_review = reviews.get_current_review()
+
+    utils.get_current_buffer = original_get_current_buffer
+    eq(review_a, captured_review)
   end)
 
   it("starts pending-review lookup concurrently with changed-file loading", function()
