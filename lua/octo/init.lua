@@ -624,6 +624,59 @@ function M.load_buffer(opts)
       end
     end
   end
+
+  ---@param shell octo.LoadShell
+  ---@param is_cached boolean
+  local function paint_shell(shell, is_cached)
+    if not is_latest_load() or not vim.api.nvim_buf_is_valid(bufnr) then
+      return
+    end
+    if has_local_changes() then
+      return
+    end
+    local octo_buf = octo_buffers[bufnr]
+    if opts.retain_complete_render and octo_buf and octo_buf.node._loadState == "complete" then
+      return
+    end
+    if cached_full_rendered or (is_cached and fresh_shell_rendered) then
+      return
+    end
+    if not is_cached then
+      fresh_shell_rendered = true
+      if cached_rendered then
+        return
+      end
+    end
+
+    vim.api.nvim_buf_call(bufnr, function()
+      vim.bo[bufnr].modifiable = true
+      vim.bo[bufnr].readonly = false
+      M.create_buffer(kind, shell, repo, false, hostname)
+      shell_rendered = true
+      if is_cached then
+        cached_rendered = true
+        mark_cached(bufnr)
+        notify_cached()
+      end
+      restore_cursor()
+    end)
+  end
+
+  -- The preview cache and the full-object cache are read concurrently. A cached
+  -- shell painted first makes the buffer non-pristine, which discards the complete
+  -- cached object and leaves the "Loading older activity" marker up until the
+  -- network load finishes. Hold cached shells until the full-object read settles.
+  local full_cache_read_pending = false
+  local deferred_cached_shell ---@type octo.LoadShell?
+  local function settle_full_cache_read()
+    full_cache_read_pending = false
+    local shell = deferred_cached_shell
+    deferred_cached_shell = nil
+    if shell then
+      paint_shell(shell, true)
+    end
+  end
+
   local cacheable_kind = kind == "pull" or kind == "issue" or kind == "discussion" or kind == "pull_diff"
   local cache_key ---@type string?
   if config.values.persistent_cache.enabled and cacheable_kind then
@@ -836,7 +889,13 @@ function M.load_buffer(opts)
     end
 
     if cache_key then
-      persistent_cache.read(cache_key, render_cached_object)
+      full_cache_read_pending = true
+      persistent_cache.read(cache_key, function(cache_entry)
+        render_cached_object(cache_entry)
+        -- render_cached_object paints via vim.schedule; queue after it (FIFO) so a
+        -- successful full paint wins and the deferred shell is dropped.
+        vim.schedule(settle_full_cache_read)
+      end)
     end
   end
 
@@ -1011,38 +1070,11 @@ function M.load_buffer(opts)
       vim.b[bufnr].octo_loading_skeleton = true
     end,
     on_shell = function(shell, is_cached)
-      if not is_latest_load() or not vim.api.nvim_buf_is_valid(bufnr) then
+      if is_cached and full_cache_read_pending then
+        deferred_cached_shell = shell
         return
       end
-      local octo_buf = octo_buffers[bufnr]
-      if has_local_changes() then
-        return
-      end
-      if opts.retain_complete_render and octo_buf and octo_buf.node._loadState == "complete" then
-        return
-      end
-      if cached_full_rendered or (is_cached and fresh_shell_rendered) then
-        return
-      end
-      if not is_cached then
-        fresh_shell_rendered = true
-        if cached_rendered then
-          return
-        end
-      end
-
-      vim.api.nvim_buf_call(bufnr, function()
-        vim.bo[bufnr].modifiable = true
-        vim.bo[bufnr].readonly = false
-        M.create_buffer(kind, shell, repo, false, hostname)
-        shell_rendered = true
-        if is_cached then
-          cached_rendered = true
-          mark_cached(bufnr)
-          notify_cached()
-        end
-        restore_cursor()
-      end)
+      paint_shell(shell, is_cached)
     end,
     on_error = handle_load_error,
     auth_context = auth_context,

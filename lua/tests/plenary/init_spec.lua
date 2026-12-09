@@ -1709,6 +1709,44 @@ describe("Octo module:", function()
     )
   end)
 
+  it("prefers the complete cached object over a cached shell that arrives first", function()
+    local bufnr = create_named_buffer "octo://github.com/owner/repo/issue/17"
+    seed_cached_issue { id = "cached", number = 17, title = "Cached issue" }
+    local requests, get_buffer = install_async_load_stubs()
+
+    octo.load_buffer { bufnr = bufnr }
+    -- The in-memory preview cache answers before the full-object file read.
+    requests[1].opts.on_shell({ id = "cached-shell", _loadState = "shell", _timelineIncomplete = true }, true)
+    assert.is_nil(get_buffer())
+
+    assert.is_true(vim.wait(1000, function()
+      return get_buffer() ~= nil
+    end))
+    vim.wait(50)
+    assert.are.same("cached", get_buffer().node.id)
+  end)
+
+  it("paints a deferred cached shell when the full-object cache misses", function()
+    config.values.persistent_cache.enabled = true
+    local bufnr = create_named_buffer "octo://github.com/owner/repo/issue/17"
+    local full_cache_callback
+    persistent_cache.read = function(_, callback)
+      full_cache_callback = callback
+    end
+    local requests, get_buffer = install_async_load_stubs()
+
+    octo.load_buffer { bufnr = bufnr }
+    requests[1].opts.on_shell({ id = "cached-shell", _loadState = "shell" }, true)
+    assert.is_nil(get_buffer())
+
+    full_cache_callback(nil)
+    assert.is_true(vim.wait(1000, function()
+      return get_buffer() ~= nil
+    end))
+    assert.are.same("cached-shell", get_buffer().node.id)
+    assert.is_true(vim.b[bufnr].octo_cached)
+  end)
+
   it("redraws a revalidated warm pull diff after clearing its cached marker", function()
     config.values.persistent_cache.enabled = true
     local bufnr = create_named_buffer "octo://github.com/owner/repo/pull/17/diff"
