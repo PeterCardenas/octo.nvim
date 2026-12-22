@@ -957,6 +957,8 @@ local function get_state_icon(state, state_reason, is_issue, is_discussion)
       return utils.icons.pull_request.closed
     elseif state == "DRAFT" then
       return utils.icons.pull_request.draft
+    elseif state == "QUEUED" then
+      return utils.icons.pull_request.queued
     end
   end
 end
@@ -1002,7 +1004,13 @@ function M.write_state(bufnr, state, number)
   if buffer:isDiscussion() then
     display_state = state
   else
-    display_state = utils.get_displayed_state(is_issue, obj.state, obj.stateReason, obj.isDraft)
+    display_state = utils.get_displayed_state(
+      is_issue,
+      obj.state,
+      obj.stateReason,
+      obj.isDraft,
+      not utils.is_blank(obj.mergeQueueEntry)
+    )
   end
 
   local is_discussion = buffer:isDiscussion()
@@ -1123,8 +1131,9 @@ end
 ---@param state string
 ---@param state_reason? string
 ---@param is_draft? boolean
-local function add_status_detail(details, is_issue, state, state_reason, is_draft)
-  local display_state = utils.get_displayed_state(is_issue, state, state_reason, is_draft)
+---@param is_queued? boolean
+local function add_status_detail(details, is_issue, state, state_reason, is_draft, is_queued)
+  local display_state = utils.get_displayed_state(is_issue, state, state_reason, is_draft, is_queued)
 
   TextChunkBuilder:new()
     :detail_label("Status")
@@ -1132,6 +1141,28 @@ local function add_status_detail(details, is_issue, state, state_reason, is_draf
       return get_state_icon(s, sr, is_issue, false)
     end)
     :write_detail_line(details)
+end
+
+---@param details [string, string][][]
+---@param entry octo.MergeQueueEntry
+local function add_merge_queue_detail(details, entry)
+  local state = utils.merge_queue_state_map[entry.state]
+  local builder = TextChunkBuilder:new()
+    :detail_label("Merge queue")
+    :text(state.message, state.hl)
+    :detail_value(" #" .. entry.position)
+
+  if not utils.is_blank(entry.estimatedTimeToMerge) then
+    -- GitHub's estimate is too rough for second precision to be meaningful.
+    local minutes = math.max(1, math.floor(entry.estimatedTimeToMerge / 60 + 0.5))
+    builder:detail_value(" (~" .. utils.format_seconds(minutes * 60) .. " to merge)")
+  end
+
+  builder:text(", added", "OctoDetailsLabel")
+  if not utils.is_blank(entry.enqueuer) then
+    builder:text(" by ", "OctoDetailsLabel"):actor(logins.format_author(entry.enqueuer))
+  end
+  builder:date(entry.enqueuedAt):write_detail_line(details)
 end
 
 --- Write issue or PR details virtual text in buffer
@@ -1146,7 +1177,14 @@ function M.write_details(bufnr, issue, update, include_status)
   local details = {} ---@type [string, string][][]
 
   if include_status then
-    add_status_detail(details, is_issue, issue.state, issue.stateReason, issue.isDraft)
+    add_status_detail(
+      details,
+      is_issue,
+      issue.state,
+      issue.stateReason,
+      issue.isDraft,
+      not utils.is_blank(issue.mergeQueueEntry)
+    )
   end
 
   table.insert(details, {
@@ -1463,7 +1501,10 @@ function M.write_details(bufnr, issue, update, include_status)
     end
 
     -- merge state
-    if not issue.merged and issue.mergeable then
+    if not issue.merged and not utils.is_blank(issue.mergeQueueEntry) then
+      -- While queued, mergeability is often UNKNOWN and the queue decides when to merge anyway.
+      add_merge_queue_detail(details, issue.mergeQueueEntry)
+    elseif not issue.merged and issue.mergeable then
       local merge_state_vt = {
         { "Merge: ", "OctoDetailsLabel" },
       }
@@ -1508,7 +1549,10 @@ function M.write_details(bufnr, issue, update, include_status)
         { "ENABLED", "OctoStateApproved" },
         { " by " },
         { issue.autoMergeRequest.enabledBy.login, "OctoUser" },
-        { " (" .. utils.auto_merge_method_map[issue.autoMergeRequest.mergeMethod] .. ")" },
+        {
+          issue.isMergeQueueEnabled == true and " (joins merge queue when ready)"
+            or " (" .. utils.auto_merge_method_map[issue.autoMergeRequest.mergeMethod] .. ")",
+        },
       }
       table.insert(details, auto_merge_vt)
     end
@@ -2872,6 +2916,30 @@ function M.write_auto_merge_disabled_event(bufnr, item)
     :heading(" disabled auto-merge")
     :date(item.createdAt)
     :write_event(bufnr)
+end
+
+---@param bufnr integer
+---@param item octo.fragments.AddedToMergeQueueEvent
+function M.write_added_to_merge_queue_event(bufnr, item)
+  item.actor = logins.format_author(item.actor)
+  TextChunkBuilder:new()
+    :timeline_marker("merge_queue")
+    :actor(item.actor)
+    :heading(" added this to the merge queue")
+    :date(item.createdAt)
+    :write_event(bufnr)
+end
+
+---@param bufnr integer
+---@param item octo.fragments.RemovedFromMergeQueueEvent
+function M.write_removed_from_merge_queue_event(bufnr, item)
+  item.actor = logins.format_author(item.actor)
+  local builder =
+    TextChunkBuilder:new():timeline_marker("merge_queue"):actor(item.actor):heading " removed this from the merge queue"
+  if not utils.is_blank(item.reason) then
+    builder:heading(": "):text(utils.remove_underscore(item.reason), "OctoDetailsLabel")
+  end
+  builder:date(item.createdAt):write_event(bufnr)
 end
 
 ---@param bufnr integer
@@ -4488,6 +4556,15 @@ function M.write_timeline_items(bufnr, obj)
       elseif item.__typename == "AutoMergeDisabledEvent" then
         M.write_auto_merge_disabled_event(bufnr, item)
         prev_is_event = true
+      elseif item.__typename == "AddedToMergeQueueEvent" then
+        M.write_added_to_merge_queue_event(bufnr, item)
+        prev_is_event = true
+      elseif item.__typename == "RemovedFromMergeQueueEvent" then
+        -- Leaving the queue by merging is already shown by the MergedEvent.
+        if item.reason ~= "merged" then
+          M.write_removed_from_merge_queue_event(bufnr, item)
+          prev_is_event = true
+        end
       elseif item.__typename == "AddedToProjectV2Event" then
         M.write_added_to_project_v2_event(bufnr, item)
         prev_is_event = true

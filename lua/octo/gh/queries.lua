@@ -191,6 +191,16 @@ query($owner: String!, $name: String!, $number: Int!, $beforeCursor: String, $en
   ---@field pageInfo octo.PageInfo
   ---@field filteredCount integer
 
+  ---@alias octo.MergeQueueEntryState "QUEUED"|"AWAITING_CHECKS"|"MERGEABLE"|"UNMERGEABLE"|"LOCKED"
+
+  ---https://docs.github.com/en/graphql/reference/objects#mergequeueentry
+  ---@class octo.MergeQueueEntry
+  ---@field position integer
+  ---@field state octo.MergeQueueEntryState
+  ---@field enqueuedAt string
+  ---@field estimatedTimeToMerge? integer|vim.NIL seconds
+  ---@field enqueuer? { login: string }|vim.NIL
+
   ---@class octo.PullRequest : octo.ReactionGroupsFragment
   ---@field _loadState? "shell"|"complete"
   ---@field id string
@@ -240,6 +250,8 @@ query($owner: String!, $name: String!, $number: Int!, $beforeCursor: String, $en
   ---@field mergeStateStatus octo.MergeStateStatus
   ---@field mergeable octo.MergeableState
   ---@field autoMergeRequest { enabledBy: { login: string }, mergeMethod: string }
+  ---@field isMergeQueueEnabled? boolean
+  ---@field mergeQueueEntry? octo.MergeQueueEntry|vim.NIL
   ---@field _rulesets? octo.RepositoryRulesetConnection  -- injected from repository-level query data
   ---@field _defaultBranchName? string                    -- injected from repository.defaultBranchRef.name
 
@@ -449,10 +461,18 @@ query PullRequest($endCursor: String, $owner: String!, $name: String!, $number: 
         enabledBy { login }
         mergeMethod
       }
+      isMergeQueueEnabled
+      mergeQueueEntry {
+        position
+        state
+        enqueuedAt
+        estimatedTimeToMerge
+        enqueuer { login }
+      }
     }
   }
 }
-]] .. fragments.cross_referenced_event .. fragments.issue .. fragments.pull_request .. fragments.connected_event .. fragments.convert_to_draft_event .. fragments.milestoned_event .. fragments.demilestoned_event .. fragments.reaction_groups .. fragments.label_connection .. fragments.label .. fragments.assignee_connection .. fragments.issue_comment .. fragments.assigned_event .. fragments.unassigned_event .. fragments.labeled_event .. fragments.unlabeled_event .. fragments.closed_event .. fragments.ready_for_review_event .. fragments.reopened_event .. fragments.pull_request_review .. fragments.pull_request_commit .. fragments.review_request_removed_event .. fragments.review_requested_event .. fragments.merged_event .. fragments.renamed_title_event .. fragments.review_dismissed_event .. fragments.pull_request_timeline_items_connection .. fragments.review_thread_information .. fragments.review_thread_comment .. fragments.deployed_event .. fragments.head_ref_deleted_event .. fragments.head_ref_restored_event .. fragments.head_ref_force_pushed_event .. fragments.auto_squash_enabled_event .. fragments.auto_merge_enabled_event .. fragments.auto_merge_disabled_event .. fragments.automatic_base_change_succeeded_event .. fragments.base_ref_changed_event .. fragments.comment_deleted_event .. fragments.locked_event .. fragments.unlocked_event .. fragments.marked_as_duplicate_event .. fragments.unmarked_as_duplicate_event
+]] .. fragments.cross_referenced_event .. fragments.issue .. fragments.pull_request .. fragments.connected_event .. fragments.convert_to_draft_event .. fragments.milestoned_event .. fragments.demilestoned_event .. fragments.reaction_groups .. fragments.label_connection .. fragments.label .. fragments.assignee_connection .. fragments.issue_comment .. fragments.assigned_event .. fragments.unassigned_event .. fragments.labeled_event .. fragments.unlabeled_event .. fragments.closed_event .. fragments.ready_for_review_event .. fragments.reopened_event .. fragments.pull_request_review .. fragments.pull_request_commit .. fragments.review_request_removed_event .. fragments.review_requested_event .. fragments.merged_event .. fragments.renamed_title_event .. fragments.review_dismissed_event .. fragments.pull_request_timeline_items_connection .. fragments.review_thread_information .. fragments.review_thread_comment .. fragments.deployed_event .. fragments.head_ref_deleted_event .. fragments.head_ref_restored_event .. fragments.head_ref_force_pushed_event .. fragments.auto_squash_enabled_event .. fragments.auto_merge_enabled_event .. fragments.auto_merge_disabled_event .. fragments.added_to_merge_queue_event .. fragments.removed_from_merge_queue_event .. fragments.automatic_base_change_succeeded_event .. fragments.base_ref_changed_event .. fragments.comment_deleted_event .. fragments.locked_event .. fragments.unlocked_event .. fragments.marked_as_duplicate_event .. fragments.unmarked_as_duplicate_event
 
   if config.values.default_to_projects_v2 then
     M.pull_request = M.pull_request
@@ -705,6 +725,14 @@ query($owner: String!, $name: String!, $number: Int!, $timelineCount: Int!) {
       mergeStateStatus
       mergeable
       autoMergeRequest { enabledBy { login } mergeMethod }
+      isMergeQueueEnabled
+      mergeQueueEntry {
+        position
+        state
+        enqueuedAt
+        estimatedTimeToMerge
+        enqueuer { login }
+      }
     }
   }
 }
@@ -2095,6 +2123,7 @@ query($owner: String!, $name: String!) {
           baseRefOid
           headRefOid
           mergeStateStatus
+          mergeQueueEntry { position state }
           commits(last: 1) {
             nodes {
               commit {

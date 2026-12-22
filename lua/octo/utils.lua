@@ -62,6 +62,7 @@ M.state_hl_map = {
   COMMENTED = "OctoStateCommented",
   DISMISSED = "OctoStateDismissed",
   PENDING = "OctoStatePending",
+  QUEUED = "OctoStatePending",
   REVIEW_REQUIRED = "OctoStatePending",
   SUBMITTED = "OctoStateSubmitted",
 }
@@ -140,6 +141,15 @@ M.merge_state_message_map = {
   HAS_HOOKS = "✓ HAS-HOOKS",
   UNKNOWN = " PENDING",
   UNSTABLE = "! UNSTABLE",
+}
+
+---@type table<octo.MergeQueueEntryState, { message: string, hl: string }>
+M.merge_queue_state_map = {
+  QUEUED = { message = "QUEUED", hl = "OctoStatePending" },
+  AWAITING_CHECKS = { message = "AWAITING CHECKS", hl = "OctoStatePending" },
+  MERGEABLE = { message = "✓ MERGEABLE", hl = "OctoStateApproved" },
+  UNMERGEABLE = { message = "× UNMERGEABLE", hl = "OctoStateDismissed" },
+  LOCKED = { message = "LOCKED", hl = "OctoStatePending" },
 }
 
 ---@alias octo.PullRequestMergeMethod "MERGE"|"SQUASH"|"REBASE"
@@ -2222,8 +2232,10 @@ end
 ---@param isIssue boolean
 ---@param state octo.IssueState|octo.PullRequestState
 ---@param stateReason? octo.IssueStateReason
+---@param isDraft? boolean
+---@param isQueued? boolean whether the pull request is in a merge queue
 ---@return string
-function M.get_displayed_state(isIssue, state, stateReason, isDraft)
+function M.get_displayed_state(isIssue, state, stateReason, isDraft, isQueued)
   if isIssue and state == "CLOSED" then
     return (not M.is_blank(stateReason) and stateReason) or state
   end
@@ -2234,6 +2246,10 @@ function M.get_displayed_state(isIssue, state, stateReason, isDraft)
 
   if isDraft then
     return "DRAFT"
+  end
+
+  if isQueued then
+    return "QUEUED"
   end
 
   return state
@@ -2266,6 +2282,7 @@ M.icons = {
   pull_request = {
     open = { " ", "OctoGreen" },
     draft = { " ", "OctoGrey" },
+    queued = { " ", "OctoYellow" },
     merged = { " ", "OctoPurple" },
     closed = { " ", "OctoRed" },
   },

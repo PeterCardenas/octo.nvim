@@ -121,6 +121,61 @@ describe("PR details merge diagnostics", function()
     vim.api.nvim_buf_delete(bufnr, { force = true })
   end)
 
+  it("shows the merge queue entry instead of the unknown merge state", function()
+    local bufnr = vim.api.nvim_create_buf(false, true)
+    local pull_request = make_pull_request()
+    pull_request.mergeable = "UNKNOWN"
+    pull_request.mergeStateStatus = "UNKNOWN"
+    pull_request.mergeQueueEntry = {
+      position = 3,
+      state = "AWAITING_CHECKS",
+      enqueuedAt = "2026-04-23T10:00:00Z",
+      estimatedTimeToMerge = 332,
+      enqueuer = { login = "queuer" },
+    }
+
+    writers.write_details(bufnr, pull_request, false, true)
+
+    local details = table.concat(get_detail_lines(bufnr), "\n")
+    assert.matches("Status: .*Queued", details)
+    assert.matches("Merge queue: AWAITING CHECKS #3 %(~6m to merge%), added by queuer ", details)
+    assert.is_nil(details:match "Merge: ")
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+  end)
+
+  it("handles a queue entry without an estimate or enqueuer", function()
+    local bufnr = vim.api.nvim_create_buf(false, true)
+    local pull_request = make_pull_request()
+    pull_request.mergeQueueEntry = {
+      position = 1,
+      state = "UNMERGEABLE",
+      enqueuedAt = "2026-04-23T10:00:00Z",
+      estimatedTimeToMerge = vim.NIL,
+      enqueuer = vim.NIL,
+    }
+
+    writers.write_details(bufnr, pull_request, false, true)
+
+    local details = table.concat(get_detail_lines(bufnr), "\n")
+    assert.matches("Merge queue: × UNMERGEABLE #1, added ", details)
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+  end)
+
+  it("explains that auto-merge joins the merge queue", function()
+    local bufnr = vim.api.nvim_create_buf(false, true)
+    local pull_request = make_pull_request()
+    pull_request.isMergeQueueEnabled = true
+    pull_request.mergeQueueEntry = vim.NIL
+    pull_request.autoMergeRequest = { enabledBy = { login = "queuer" }, mergeMethod = "SQUASH" }
+
+    writers.write_details(bufnr, pull_request, false, true)
+
+    assert.is_true(
+      vim.tbl_contains(get_detail_lines(bufnr), "Auto-merge: ENABLED by queuer (joins merge queue when ready)")
+    )
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+  end)
+
   it("renders a draft PR with no checks", function()
     local bufnr = vim.api.nvim_create_buf(false, true)
     local pull_request = make_pull_request()

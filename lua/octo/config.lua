@@ -251,6 +251,7 @@ function M.get_default_values()
       renamed = "  ",
       automatic_base_change_succeeded = "  ",
       base_ref_changed = "  ",
+      merge_queue = "  ",
       merged = { "  ", "OctoPurple" },
       closed = {
         closed = { "  ", "OctoRed" },

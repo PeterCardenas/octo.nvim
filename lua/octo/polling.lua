@@ -16,6 +16,7 @@ local M = {}
 ---@field hostname string|nil
 ---@field last_updated_at string
 ---@field last_merge_state string
+---@field last_merge_queue_fingerprint string
 ---@field last_check_fingerprint string
 ---@field last_diff_fingerprint string
 ---@field remote_changed boolean
@@ -145,6 +146,18 @@ local function check_fingerprint(rollup)
   return table.concat(parts, ",")
 end
 
+---Queue movement does not bump the PR's updatedAt, so it is tracked separately.
+---The time estimate is excluded because it drifts constantly and would force reloads.
+---@param node table|nil
+---@return string
+local function merge_queue_fingerprint(node)
+  local entry = node and node.mergeQueueEntry
+  if utils.is_blank(entry) then
+    return ""
+  end
+  return entry.position .. entry.state
+end
+
 ---@param node table|nil
 ---@return string
 local function diff_fingerprint(node)
@@ -230,6 +243,7 @@ local function start_timer(interval)
 
                 local remote_updated_at = node.updatedAt or ""
                 local remote_merge_state = node.mergeStateStatus or ""
+                local remote_queue_fp = merge_queue_fingerprint(node)
                 local remote_diff_fp = diff_fingerprint(node)
                 local remote_rollup = vim.tbl_get(node, "commits", "nodes", 1, "commit", "statusCheckRollup")
                 local remote_check_fp = check_fingerprint(remote_rollup)
@@ -243,6 +257,7 @@ local function start_timer(interval)
                   tracking.kind ~= "pull_diff"
                   and remote_updated_at == current_tracking.last_updated_at
                   and remote_merge_state == current_tracking.last_merge_state
+                  and remote_queue_fp == current_tracking.last_merge_queue_fingerprint
                   and remote_check_fp == current_tracking.last_check_fingerprint
                 then
                   finish()
@@ -291,6 +306,7 @@ local function start_timer(interval)
                       end
                       latest_tracking.last_updated_at = remote_updated_at
                       latest_tracking.last_merge_state = remote_merge_state
+                      latest_tracking.last_merge_queue_fingerprint = remote_queue_fp
                       latest_tracking.last_check_fingerprint = remote_check_fp
                       latest_tracking.last_diff_fingerprint = remote_diff_fp
                       latest_tracking.remote_changed = false
@@ -383,6 +399,7 @@ function M.update_buffer(bufnr)
   local node = octo_buf.node
   tracking.last_updated_at = octo_buf:get_updated_at() or ""
   tracking.last_merge_state = (node and node.mergeStateStatus) or ""
+  tracking.last_merge_queue_fingerprint = merge_queue_fingerprint(node)
   tracking.last_check_fingerprint = check_fingerprint(node and node.statusCheckRollup)
   tracking.last_diff_fingerprint = octo_buf:get_diff_fingerprint()
 end
@@ -422,6 +439,7 @@ function M.track_buffer(bufnr)
     hostname = hostname,
     last_updated_at = octo_buf:get_updated_at() or "",
     last_merge_state = merge_state,
+    last_merge_queue_fingerprint = merge_queue_fingerprint(node),
     last_check_fingerprint = check_fp,
     last_diff_fingerprint = octo_buf:get_diff_fingerprint(),
     remote_changed = false,

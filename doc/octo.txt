@@ -9,7 +9,8 @@ INTRODUCTION                                    *octo*
 Edit and review GitHub issues, pull requests, and discussions from the comfort
 of your favorite editor.
 Pull request detail views summarize merge diagnostics, including unstable
-optional-check failures.
+optional-check failures. While a pull request is in a merge queue, they show its
+position, state and estimated time to merge instead.
 
 Use `gO` to access the contents of this helpfile.
 

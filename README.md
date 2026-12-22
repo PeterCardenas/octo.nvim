@@ -59,6 +59,7 @@ then delete it.
 - Add/Remove label, reactions, assignees, project cards, reviewers, etc.
 - Add Review PRs
 - Surface PR merge diagnostics, including unstable optional-check failures
+- Surface merge queue position, state and estimated time to merge
 - Interact with `GitHub CLI` from [`lua`](https://github.com/pwntester/octo.nvim/discussions/876) with `octo.gh` module.
 
 ## 🔥 Examples
@@ -281,6 +282,7 @@ require"octo".setup {
     renamed = "  ",
     automatic_base_change_succeeded = "  ",
     base_ref_changed = "  ",
+    merge_queue = "  ",
     merged = { "  ", "OctoPurple" },
     closed = {
       closed = { "  ", "OctoRed" },

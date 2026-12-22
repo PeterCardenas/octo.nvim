@@ -236,6 +236,34 @@ fragment AutoMergeDisabledEventFragment on AutoMergeDisabledEvent {
 }
 ]]
 
+  ---https://docs.github.com/en/graphql/reference/objects#addedtomergequeueevent
+  ---@class octo.fragments.AddedToMergeQueueEvent
+  ---@field __typename "AddedToMergeQueueEvent"
+  ---@field actor { login: string }
+  ---@field createdAt string
+
+  M.added_to_merge_queue_event = [[
+fragment AddedToMergeQueueEventFragment on AddedToMergeQueueEvent {
+  actor { login }
+  createdAt
+}
+]]
+
+  ---https://docs.github.com/en/graphql/reference/objects#removedfrommergequeueevent
+  ---@class octo.fragments.RemovedFromMergeQueueEvent
+  ---@field __typename "RemovedFromMergeQueueEvent"
+  ---@field actor { login: string }
+  ---@field createdAt string
+  ---@field reason? string
+
+  M.removed_from_merge_queue_event = [[
+fragment RemovedFromMergeQueueEventFragment on RemovedFromMergeQueueEvent {
+  actor { login }
+  createdAt
+  reason
+}
+]]
+
   ---https://docs.github.com/en/graphql/reference/objects#headrefdeletedevent
   ---@class octo.fragments.HeadRefDeletedEvent
   ---@field __typename "HeadRefDeletedEvent"
@@ -1351,6 +1379,8 @@ fragment IssueTimelineItemsConnectionFragment on IssueTimelineItemsConnection {
     ...AutoSquashEnabledEventFragment
     ...AutoMergeEnabledEventFragment
      ...AutoMergeDisabledEventFragment
+    ...AddedToMergeQueueEventFragment
+    ...RemovedFromMergeQueueEventFragment
     ...CommentDeletedEventFragment
     ...LockedEventFragment
     ...UnlockedEventFragment
@@ -1372,7 +1402,7 @@ fragment IssueTimelineItemsConnectionFragment on IssueTimelineItemsConnection {
     "...PullRequestCommitDetailFragment",
     1
   )
-  ---@alias octo.PullRequestTimelineItem octo.fragments.AssignedEvent|octo.fragments.UnassignedEvent|octo.fragments.AutomaticBaseChangeSucceededEvent|octo.fragments.BaseRefChangedEvent|octo.fragments.ClosedEvent|octo.fragments.ConnectedEvent|octo.fragments.ConvertToDraftEvent|octo.fragments.CrossReferencedEvent|octo.fragments.DemilestonedEvent|octo.fragments.IssueComment|octo.fragments.LabeledEvent|octo.fragments.MergedEvent|octo.fragments.MilestonedEvent|octo.fragments.PullRequestCommit|octo.fragments.PullRequestReview|octo.fragments.ReadyForReviewEvent|octo.fragments.RenamedTitleEvent|octo.fragments.ReopenedEvent|octo.fragments.ReviewDismissedEvent|octo.fragments.ReviewRequestRemovedEvent|octo.fragments.ReviewRequestedEvent|octo.fragments.UnlabeledEvent|octo.fragments.DeployedEvent|octo.fragments.HeadRefDeletedEvent|octo.fragments.HeadRefRestoredEvent|octo.fragments.HeadRefForcePushedEvent|octo.fragments.AutoSquashEnabledEvent|octo.fragments.AutoMergeEnabledEvent|octo.fragments.AutoMergeDisabledEvent|octo.fragments.AddedToProjectV2Event|octo.fragments.RemovedFromProjectV2Event|octo.fragments.ProjectV2ItemStatusChangedEvent|octo.fragments.LockedEvent|octo.fragments.UnlockedEvent|octo.fragments.MarkedAsDuplicateEvent|octo.fragments.UnmarkedAsDuplicateEvent
+  ---@alias octo.PullRequestTimelineItem octo.fragments.AssignedEvent|octo.fragments.UnassignedEvent|octo.fragments.AutomaticBaseChangeSucceededEvent|octo.fragments.BaseRefChangedEvent|octo.fragments.ClosedEvent|octo.fragments.ConnectedEvent|octo.fragments.ConvertToDraftEvent|octo.fragments.CrossReferencedEvent|octo.fragments.DemilestonedEvent|octo.fragments.IssueComment|octo.fragments.LabeledEvent|octo.fragments.MergedEvent|octo.fragments.MilestonedEvent|octo.fragments.PullRequestCommit|octo.fragments.PullRequestReview|octo.fragments.ReadyForReviewEvent|octo.fragments.RenamedTitleEvent|octo.fragments.ReopenedEvent|octo.fragments.ReviewDismissedEvent|octo.fragments.ReviewRequestRemovedEvent|octo.fragments.ReviewRequestedEvent|octo.fragments.UnlabeledEvent|octo.fragments.DeployedEvent|octo.fragments.HeadRefDeletedEvent|octo.fragments.HeadRefRestoredEvent|octo.fragments.HeadRefForcePushedEvent|octo.fragments.AutoSquashEnabledEvent|octo.fragments.AutoMergeEnabledEvent|octo.fragments.AutoMergeDisabledEvent|octo.fragments.AddedToMergeQueueEvent|octo.fragments.RemovedFromMergeQueueEvent|octo.fragments.AddedToProjectV2Event|octo.fragments.RemovedFromProjectV2Event|octo.fragments.ProjectV2ItemStatusChangedEvent|octo.fragments.LockedEvent|octo.fragments.UnlockedEvent|octo.fragments.MarkedAsDuplicateEvent|octo.fragments.UnmarkedAsDuplicateEvent
 
   ---@class octo.fragments.PullRequestTimelineItemsConnection
   ---@field nodes octo.PullRequestTimelineItem[]

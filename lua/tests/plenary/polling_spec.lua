@@ -247,6 +247,58 @@ describe("Polling module:", function()
       assert.are.equal(2, #requests)
     end)
 
+    it("reloads a pull request when only its merge queue position changes", function()
+      polling.untrack_buffer(next(polling.status().buffers))
+      local bufnr = vim.api.nvim_create_buf(false, true)
+      table.insert(created_buffers, bufnr)
+      vim.api.nvim_buf_set_name(bufnr, "octo://owner/repo/pull/7")
+      local node = {
+        updatedAt = "same-time",
+        mergeStateStatus = "UNKNOWN",
+        mergeQueueEntry = { position = 3, state = "AWAITING_CHECKS" },
+      }
+      _G.octo_buffers[bufnr] = {
+        kind = "pull",
+        repo = "owner/repo",
+        number = 7,
+        node = node,
+        get_updated_at = function()
+          return node.updatedAt
+        end,
+        get_diff_fingerprint = function()
+          return ""
+        end,
+        has_local_changes = function()
+          return false
+        end,
+        configure = function() end,
+      }
+      polling.track_buffer(bufnr)
+
+      local octo = require "octo"
+      local original_load_buffer = octo.load_buffer
+      local reloads = 0
+      octo.load_buffer = function(opts)
+        reloads = reloads + 1
+        opts.on_reload()
+      end
+      local function respond_with_position(position)
+        local remote = vim.deepcopy(node)
+        remote.mergeQueueEntry.position = position
+        requests[#requests].opts.cb(vim.json.encode { data = { repository = { issueOrPullRequest = remote } } }, nil)
+      end
+
+      advance(10000)
+      respond_with_position(3)
+      local unchanged_reloads = reloads
+      advance(10000)
+      respond_with_position(2)
+      octo.load_buffer = original_load_buffer
+
+      assert.are.equal(0, unchanged_reloads)
+      assert.are.equal(1, reloads)
+    end)
+
     it("slows down below 20, 10 and 5 percent remaining", function()
       advance(10000)
       respond(1000)
