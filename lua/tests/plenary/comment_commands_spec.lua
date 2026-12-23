@@ -717,7 +717,7 @@ describe("adding a top-level comment", function()
       nil
     )
     assert.is_true(vim.wait(1000, function()
-      return load_count == 2 and octo_buffers[bufnr] ~= buffer
+      return load_count == 2 and octo_buffers[bufnr].node == fresh
     end))
 
     local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
@@ -3153,7 +3153,7 @@ describe("adding a top-level comment", function()
     end))
 
     assert.are.equal(0, #requests)
-    assert.is_true(loaded_options.retain_complete_render)
+    assert.are.same(bufnr, loaded_options.bufnr)
     assert.is_nil(buffer:get_reaction_metadata(-1))
     assert.is_true(
       table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\\n"):find("remote shell activity", 1, true) ~= nil

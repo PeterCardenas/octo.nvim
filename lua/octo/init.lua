@@ -156,7 +156,6 @@ end
 ---@field on_error? fun()
 ---@field discard_local_changes? boolean
 ---@field discard_snapshot? ReloadDiscardSnapshot
----@field retain_complete_render? boolean
 
 ---@param buffer OctoBuffer?
 ---@return ReloadDiscardSnapshot
@@ -622,7 +621,11 @@ function M.load_buffer(opts)
       return
     end
     local octo_buf = octo_buffers[bufnr]
-    if opts.retain_complete_render and octo_buf and octo_buf.node._loadState == "complete" then
+    -- A shell is a truncated preview (newest timeline page only). Background
+    -- refreshes (polling, post-save, manual reload) must not downgrade a complete
+    -- render to it; the full response repaints in place. Only an explicit discard
+    -- (`:e!`) paints the shell over a complete model.
+    if octo_buf and octo_buf.node._loadState == "complete" and not opts.discard_local_changes then
       return
     end
     if cached_full_rendered or (is_cached and fresh_shell_rendered) then
@@ -985,11 +988,14 @@ function M.load_buffer(opts)
       return
     end
 
+    -- A complete render kept visible through the shell phase is repainted in place,
+    -- like a shell, so folds and the cursor captured now survive the refresh.
+    local repaint_in_place = octo_buf ~= nil and (shell_rendered or octo_buf.node._loadState == "complete")
     local comment_fold_states = {} ---@type table<string, { start_offset: integer, end_offset: integer, closed: boolean }[]>
-    if shell_rendered and octo_buf then
+    if repaint_in_place and octo_buf then
       comment_fold_states = capture_comment_fold_states(octo_buf)
     end
-    if shell_rendered and win and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr then
+    if repaint_in_place and win and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr then
       if octo_buf then
         cursor_comment_anchor = capture_cursor_comment_anchor(octo_buf)
       end
@@ -1001,7 +1007,7 @@ function M.load_buffer(opts)
     vim.api.nvim_buf_call(bufnr, function()
       vim.bo[bufnr].modifiable = true
       vim.bo[bufnr].readonly = false
-      if shell_rendered and octo_buf then
+      if repaint_in_place and octo_buf then
         octo_buf:update_node(obj)
         -- Rendering clears the old comment extmarks, so their metadata must be rebuilt too.
         octo_buf.commentsMetadata = {}

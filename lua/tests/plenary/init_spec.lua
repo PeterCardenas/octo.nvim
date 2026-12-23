@@ -1948,26 +1948,26 @@ describe("Octo module:", function()
     assert.is_nil(vim.b[bufnr].octo_cached)
   end)
 
-  it("keeps the complete render visible while a post-save refresh receives its shell", function()
+  it("keeps the complete render visible while a background refresh receives its shell", function()
     local bufnr = create_named_buffer "octo://owner/repo/issue/17"
-    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "complete saved view" })
-    local complete_model = {
-      node = { _loadState = "complete" },
-      has_local_changes = function()
-        return false
-      end,
-    }
-    _G.octo_buffers[bufnr] = complete_model
     local requests, get_buffer = install_async_load_stubs()
+    vim.api.nvim_buf_call(bufnr, function()
+      octo.create_buffer("issue", { id = "complete", _loadState = "complete" })
+    end)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "complete saved view" })
+    local complete_model = get_buffer()
 
-    octo.load_buffer { bufnr = bufnr, retain_complete_render = true }
+    octo.load_buffer { bufnr = bufnr }
+    requests[1].opts.on_shell({ id = "cached shell", _loadState = "shell" }, true)
     requests[1].opts.on_shell { id = "shell", _loadState = "shell" }
 
-    assert.are.same(complete_model, _G.octo_buffers[bufnr])
+    assert.are.same("complete", complete_model.node.id)
     assert.are.same({ "complete saved view" }, vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
 
     requests[1].callback { id = "full", _loadState = "complete" }
-    assert.are.same("full", get_buffer().node.id)
+    -- The live model is repainted in place rather than recreated.
+    assert.are.equal(complete_model, _G.octo_buffers[bufnr])
+    assert.are.same("full", complete_model.node.id)
   end)
 
   it("keeps shell edits while retaining the complete model for save", function()
