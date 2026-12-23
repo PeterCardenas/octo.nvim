@@ -9,6 +9,7 @@ function M.fetch_rate_limits(callback)
   gh.api.get {
     "/rate_limit",
     opts = {
+      scope = "account",
       cb = function(output, stderr)
         if stderr and not utils.is_blank(stderr) then
           callback(nil, stderr)

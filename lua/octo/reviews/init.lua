@@ -309,6 +309,7 @@ function Review:retrieve_review_state(callback, on_error)
     F = { reviewId = review_id },
     opts = {
       hostname = self.pull_request.hostname,
+      scope = { repo = self.pull_request.repo },
       cb = gh.create_callback {
         failure = function(message)
           if message:lower():find("could not resolve to a node", 1, true) then

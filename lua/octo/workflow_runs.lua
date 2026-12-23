@@ -25,6 +25,7 @@ local gh = require "octo.gh"
 ---@field workflowName string
 ---@field jobs WorkflowJob[]
 ---@field repo? string
+---@field hostname? string
 
 ---@class WorkflowJob
 ---@field completedAt string
@@ -289,23 +290,28 @@ local function write_zipped_file(stdout)
     end
 end
 
-local function get_logs(id, repo)
+local log_download_timeout = 5 * 60 * 1000
+
+---gh infers the repository of `gh run` and `gh workflow` from the current directory.
+---@return octo.gh.DeclaredScope
+local function cwd_scope()
+  return { repo = utils.get_remote_name() }
+end
+
+local function get_logs(id, repo, hostname)
   utils.info "Fetching workflow logs (this may take a while) ..."
-  local reponame = repo or utils.get_remote_name()
-  local cmd = {
-    "gh",
-    "api",
-    string.format("repos/%s/actions/runs/%s/logs", reponame, id, 0),
+  local stdout, stderr, status = gh.api.get {
+    "repos/{repo}/actions/runs/{id}/logs",
+    format = { repo = repo or utils.get_remote_name(), id = id },
+    opts = { mode = "sync", hostname = hostname, raw_output = true, timeout = log_download_timeout },
   }
 
-  local out = vim.system(cmd):wait()
-
-  if out.code ~= 0 then
-    utils.error("Failed to fetch logs: " .. (out.stderr or "Unknown error"))
+  if status ~= 0 or not stdout then
+    utils.error("Failed to fetch logs: " .. (stderr or "Unknown error"))
     return
   end
 
-  local zip_location, cleanup = write_zipped_file(out.stdout)
+  local zip_location, cleanup = write_zipped_file(stdout)
 
   ---@param node WorkflowNode
   M.traverse(M.tree, function(node)
@@ -378,7 +384,7 @@ local keymaps = {
   end,
   [mappings.open_in_browser.lhs] = function(api)
     local id = api.current_wf.databaseId
-    navigation.open_in_browser("workflow_run", nil, id)
+    navigation.open_in_browser("workflow_run", api.current_wf.repo, id, api.current_wf.hostname)
   end,
   [mappings.copy_url.lhs] = function(api)
     local url = api.current_wf.url
@@ -426,7 +432,7 @@ local tree_keymaps = {
           return
         end
         if not next(node.children) then
-          get_logs(M.current_wf.databaseId, M.current_wf.repo)
+          get_logs(M.current_wf.databaseId, M.current_wf.repo, M.current_wf.hostname)
         end
       end
     else
@@ -530,7 +536,7 @@ local function get_workflow_header()
   return lines
 end
 
-local function update_job_details(id, repo)
+local function update_job_details(id, repo, hostname)
   if M.wf_cache[id] ~= nil then
     M.refresh()
     return
@@ -541,6 +547,8 @@ local function update_job_details(id, repo)
     repo = repo,
     json = fields,
     opts = {
+      hostname = hostname,
+      scope = not repo and cwd_scope() or nil,
       cb = function(output, stderr)
         if stderr and not utils.is_blank(stderr) then
           utils.print_err(stderr)
@@ -549,6 +557,7 @@ local function update_job_details(id, repo)
           ---@type WorkflowRun
           local job_details = vim.json.decode(output)
           job_details.repo = repo
+          job_details.hostname = hostname
           M.wf_cache[id] = job_details
           M.current_wf = job_details
           M.tree = generate_workflow_tree(job_details)
@@ -562,14 +571,15 @@ end
 ---@param id string
 ---@param repo? string
 ---@param buf integer
-local function populate_preview_buffer(id, repo, buf)
+---@param hostname? string
+local function populate_preview_buffer(id, repo, buf, hostname)
   local cached = M.wf_cache[id]
   if cached and vim.api.nvim_buf_is_valid(buf) then
     M.current_wf = cached
     M.tree = generate_workflow_tree(cached)
     M.refresh()
   else
-    update_job_details(id, repo)
+    update_job_details(id, repo, hostname)
   end
 end
 
@@ -683,7 +693,7 @@ local function get_workflow_runs_sync(opts)
     json = run_list_fields,
     limit = workflow_limit,
     branch = opts.branch,
-    opts = { mode = "sync" },
+    opts = { mode = "sync", scope = cwd_scope() },
   }
   if stderr and not utils.is_blank(stderr) then
     utils.print_err(stderr)
@@ -735,12 +745,12 @@ local function get_workflow_runs_sync(opts)
   return lines
 end
 
----@param selected { id: string, repo: string }
+---@param selected { id: string, repo: string, hostname?: string }
 function M.render(selected)
   local new_buf = vim.api.nvim_create_buf(true, true)
   M.buf = new_buf
   vim.api.nvim_set_current_buf(new_buf)
-  populate_preview_buffer(selected.id, selected.repo, new_buf)
+  populate_preview_buffer(selected.id, selected.repo, new_buf, selected.hostname)
   vim.api.nvim_buf_set_name(new_buf, selected.name)
 end
 
@@ -759,10 +769,10 @@ function M.list(opts)
 end
 
 function M.refetch()
-  local id = M.current_wf.databaseId
+  local id, repo, hostname = M.current_wf.databaseId, M.current_wf.repo, M.current_wf.hostname
   M.wf_cache[id] = nil
   M.current_wf = nil
-  populate_preview_buffer(id, nil, M.buf)
+  populate_preview_buffer(id, repo, M.buf, hostname)
 end
 
 ---@param db_id number | nil
@@ -808,7 +818,7 @@ local function find_workflow_path_by_name(workflow_name)
   return gh.workflow.list {
     json = "name,path",
     jq = jq,
-    opts = { mode = "sync" },
+    opts = { mode = "sync", scope = cwd_scope() },
   }
 end
 
@@ -825,7 +835,7 @@ function M.edit(workflow_name)
     return
   end
 
-  vim.cmd.edit(path)
+  utils.open_name("edit", path)
 end
 
 function M.workflow_list(opts)
@@ -838,7 +848,7 @@ function M.workflow_list(opts)
   local names = gh.workflow.list {
     json = "name",
     jq = "map(.name)",
-    opts = { mode = "sync" },
+    opts = { mode = "sync", scope = cwd_scope() },
   }
   if not names then
     utils.error "Failed to get workflow names"

@@ -56,6 +56,7 @@ return function(opts)
         since = opts.since,
       },
       opts = {
+        scope = "account",
         headers = { headers.diff },
         stream_cb = function(data, err)
           if err and not utils.is_blank(err) then

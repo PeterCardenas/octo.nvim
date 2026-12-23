@@ -7,6 +7,7 @@ describe("Octo module:", function()
   local config
   local persistent_cache
   local original_cache_enabled
+  local original_gh_env
   local original_enable_native_completion
   local original_get
   local original_graphql
@@ -46,6 +47,7 @@ describe("Octo module:", function()
     original_system = vim.system
     original_system_fn = vim.fn.system
     original_cache_enabled = config.values.persistent_cache.enabled
+    original_gh_env = config.values.gh_env
     original_enable_native_completion = config.values.enable_native_completion
     config.values.persistent_cache.enabled = false
     original_get = gh.api.get
@@ -54,7 +56,7 @@ describe("Octo module:", function()
     original_get_remote_host = require("octo.utils").get_remote_host
     gh.get_auth_context = function(hostname, callback)
       callback {
-        hostname = hostname,
+        hostname = hostname or "github.com",
         token = "octo-test-token",
         fingerprint = "octo-test-user",
         env = {},
@@ -75,6 +77,7 @@ describe("Octo module:", function()
 
   after_each(function()
     config.values.persistent_cache.enabled = original_cache_enabled
+    config.values.gh_env = original_gh_env
     config.values.enable_native_completion = original_enable_native_completion
     persistent_cache.key = original_cache_key
     persistent_cache.read = original_cache_read
@@ -423,17 +426,14 @@ describe("Octo module:", function()
     assert.is_false(load_started)
   end)
 
-  it("keeps a hostless buffer bound to the host resolved before token lookup", function()
+  it("leaves the host of a hostless buffer to the resolver and binds the load to its answer", function()
     local bufnr = create_named_buffer "octo://owner/repo/issue/29"
-    local utils = require "octo.utils"
-    local active_host = "first-host.example"
     local auth_callback
-    local requested_host
-    utils.get_remote_host = function()
-      return active_host
-    end
-    gh.get_auth_context = function(hostname, callback)
+    local requested_host = "not requested"
+    local requested_repo
+    gh.get_auth_context = function(hostname, callback, repo)
       requested_host = hostname
+      requested_repo = repo
       auth_callback = callback
     end
     octo.load = function(repo, kind, id, hostname, _, opts)
@@ -445,8 +445,8 @@ describe("Octo module:", function()
     end
 
     octo.load_buffer { bufnr = bufnr }
-    assert.are.same("first-host.example", requested_host)
-    active_host = "second-host.example"
+    assert.is_nil(requested_host)
+    assert.are.same("owner/repo", requested_repo)
     auth_callback {
       hostname = "first-host.example",
       token = "token",
@@ -473,8 +473,14 @@ describe("Octo module:", function()
     vim.fn.system = function()
       error "synchronous vim.fn.system called on a buffer load"
     end
+    -- A configuration of its own keeps accounts discovered by other tests out of this one.
+    config.values.gh_env = { GH_CONFIG_DIR = vim.fn.tempname() }
     vim.system = function(argv, _, callback)
       assert.are.same("auth", argv[2])
+      if argv[3] == "status" then
+        callback { code = 0, stdout = '{"hosts":{}}', stderr = "" }
+        return { kill = function() end }
+      end
       assert.are.same("token", argv[3])
       auth_callbacks[#auth_callbacks + 1] = callback
       return {
@@ -486,7 +492,9 @@ describe("Octo module:", function()
     end
 
     octo.load_buffer { bufnr = bufnr }
-    assert.are.same(1, #auth_callbacks)
+    assert.is_true(vim.wait(100, function()
+      return #auth_callbacks == 1
+    end))
     auth_callbacks[1] { code = 0, stdout = "account-a-secret" }
     assert.is_true(vim.wait(100, function()
       return #cache_identities >= 2

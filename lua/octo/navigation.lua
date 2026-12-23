@@ -14,22 +14,37 @@ Opens a url in your default browser, bypassing gh.
 function M.open_in_browser_raw(url)
   local os_name = vim.uv.os_uname().sysname
   local is_windows = vim.uv.os_uname().version:match "Windows"
+  -- Tag names and query strings may contain characters the shell would interpret.
+  local quoted_url = "'" .. url:gsub("'", "%%27") .. "'"
 
   if os_name == "Darwin" then
-    os.execute("open " .. url)
+    os.execute("open " .. quoted_url)
   elseif os_name == "Linux" then
-    os.execute("xdg-open " .. url)
+    os.execute("xdg-open " .. quoted_url)
   elseif is_windows then
     os.execute("start " .. url)
   end
 end
 
+---@param number integer|string
+---@param owner string
+local function open_project_in_browser(number, owner)
+  -- Whether the owner is a user or an organization changes the URL, so gh has to look it up.
+  gh.project.view {
+    number,
+    owner = owner,
+    format = "json",
+    jq = ".url",
+    opts = { cb = gh.create_callback { success = M.open_in_browser_raw } },
+  }
+end
+
 ---@param kind? "issue"|"pull_request"|"discussion"|"repo"|"gist"|"project"|"workflow_run"|"release"
 ---@param repo? string|{ url: string }
 ---@param number? integer|string
-function M.open_in_browser(kind, repo, number)
-  local cmd ---@type string
-  local remote = utils.get_remote_host()
+---@param hostname? string host of the repository, defaults to the one of the current directory
+function M.open_in_browser(kind, repo, number, hostname)
+  local remote = hostname or utils.get_remote_host()
   if not remote then
     utils.error "Cannot find repo remote host"
     return
@@ -38,64 +53,59 @@ function M.open_in_browser(kind, repo, number)
   if not kind and not repo then
     local buffer = utils.get_current_buffer()
     if not buffer then
-      local owner_repo = utils.get_remote_name()
-      if not owner_repo then
+      repo = utils.get_remote_name()
+      if not repo then
         utils.error "No remote repository found"
         return
       end
-      cmd = string.format("gh repo view --web %s", owner_repo)
-      ---@diagnostic disable-next-line: param-type-mismatch
-      return pcall(vim.cmd, "silent !" .. cmd)
-    end
-    if buffer:isPullRequest() then
-      cmd = string.format("gh pr view --web -R %s/%s %d", remote, buffer.repo, buffer.number)
-    elseif buffer:isIssue() then
-      cmd = string.format("gh issue view --web -R %s/%s %d", remote, buffer.repo, buffer.number)
-    elseif buffer:isRepo() then
-      cmd = string.format("gh repo view --web %s/%s", remote, buffer.repo)
+      kind = "repo"
     elseif buffer:isDiscussion() then
-      local url = buffer:discussion().url
-      M.open_in_browser_raw(url)
+      M.open_in_browser_raw(buffer:discussion().url)
       return
-    elseif buffer:isRelease() then
-      gh.release.view {
-        buffer:release().tagName,
-        repo = buffer.repo,
-        web = true,
-      }
-      return
-    end
-  else
-    if kind == "pr" or kind == "pull_request" then
-      cmd = string.format("gh pr view --web -R %s/%s %d", remote, repo, number)
-    elseif kind == "issue" then
-      cmd = string.format("gh issue view --web -R %s/%s %d", remote, repo, number)
-    elseif kind == "repo" then
-      assert(repo, "repo is required")
-      cmd = string.format("gh repo view --web %s", repo.url)
-    elseif kind == "gist" then
-      cmd = string.format("gh gist view --web %s", number)
-    elseif kind == "project" then
-      cmd = string.format("gh project view --owner %s --web %s", repo, number)
-    elseif kind == "workflow_run" then
-      cmd = string.format("gh run view %s --web", number)
-    elseif kind == "release" then
-      gh.release.view {
-        number,
-        repo = repo,
-        web = true,
-      }
-      return
+    else
+      remote = buffer.hostname or remote
+      repo = buffer.repo
+      number = buffer.number
+      if buffer:isPullRequest() then
+        kind = "pull_request"
+      elseif buffer:isIssue() then
+        kind = "issue"
+      elseif buffer:isRepo() then
+        kind = "repo"
+      elseif buffer:isRelease() then
+        kind = "release"
+        number = buffer:release().tagName
+      end
     end
   end
-  ---@diagnostic disable-next-line: param-type-mismatch
-  pcall(vim.cmd, "silent !" .. cmd)
+
+  -- These pages have predictable URLs, so opening them needs neither gh nor an account.
+  if kind == "pr" or kind == "pull_request" then
+    M.open_in_browser_raw(string.format("https://%s/%s/pull/%d", remote, repo, number))
+  elseif kind == "issue" then
+    M.open_in_browser_raw(string.format("https://%s/%s/issues/%d", remote, repo, number))
+  elseif kind == "repo" then
+    assert(repo, "repo is required")
+    M.open_in_browser_raw(type(repo) == "table" and repo.url or string.format("https://%s/%s", remote, repo))
+  elseif kind == "gist" then
+    local gists = remote:lower() == "github.com" and "https://gist.github.com" or "https://" .. remote .. "/gist"
+    M.open_in_browser_raw(gists .. "/" .. number)
+  elseif kind == "project" then
+    open_project_in_browser(number --[[@as integer|string]], repo --[[@as string]])
+  elseif kind == "workflow_run" then
+    M.open_in_browser_raw(
+      string.format("https://%s/%s/actions/runs/%s", remote, repo or utils.get_remote_name(), number)
+    )
+  elseif kind == "release" then
+    local tag = vim.uri_encode(tostring(number), "rfc2396")
+    M.open_in_browser_raw(string.format("https://%s/%s/releases/tag/%s", remote, repo, tag))
+  end
 end
 
 local function open_file_if_found(path, line)
   local stat = vim.uv.fs_stat(path)
   if stat and stat.type then
-    vim.cmd("e " .. path)
+    utils.open_name("edit", path)
     vim.api.nvim_win_set_cursor(0, { line, 0 })
     return true
   end

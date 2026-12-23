@@ -71,7 +71,7 @@ describe("render identity across progressive updates", function()
     original_buffers = _G.octo_buffers
     _G.octo_buffers = {}
     gh.get_auth_context = function(hostname, callback)
-      callback { hostname = hostname, token = "test-token", fingerprint = "test-identity", env = {} }
+      callback { hostname = hostname or "github.com", token = "test-token", fingerprint = "test-identity", env = {} }
     end
     config.values.persistent_cache.enabled = false
     polling.track_buffer = function() end

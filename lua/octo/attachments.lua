@@ -1,11 +1,13 @@
 local config = require "octo.config"
 local constants = require "octo.constants"
+local gh = require "octo.gh"
 local utils = require "octo.utils"
 local M = {}
 
 local namespace = vim.api.nvim_create_namespace "octo_attachments"
 local signature = "\137PNG\r\n\26\n"
 local max_size = 10 * 1024 * 1024
+local upload_timeout = 5 * 60 * 1000
 local api_host = "github.com"
 local api_base = "https://api.github.com"
 
@@ -61,35 +63,26 @@ local function read_png(path)
   return true
 end
 
+---Reads here only check what the upload itself may do, and the upload runs as the active account,
+---so they must not run as another account that happens to see the repository.
 ---@param args string[]
 ---@param callback fun(output: string?, err?: string)
-local function run_gh(args, callback)
-  local env = config.values.gh_env
-  if type(env) == "function" then
-    ---@type boolean, table<string, string|integer>
-    local env_ok, configured_env = pcall(env)
-    if not env_ok then
-      callback(nil, tostring(configured_env))
-      return
-    end
-    env = configured_env
-  end
-  local start_ok, start_err = pcall(
-    vim.system,
-    vim.list_extend({ config.values.gh_cmd }, args),
-    { text = true, env = env },
-    vim.schedule_wrap(function(result)
-      if result.code ~= 0 then
-        local message = result.stderr ~= "" and result.stderr or result.stdout or "GitHub CLI request failed"
-        callback(nil, message:gsub("%s+$", ""))
+---@param timeout? integer
+local function run_gh(args, callback, timeout)
+  gh.run {
+    args = args,
+    hostname = api_host,
+    scope = "mutation-preflight",
+    timeout = timeout,
+    cb = function(stdout, stderr, status)
+      if status ~= 0 then
+        local message = utils.is_blank(stderr) and stdout or stderr
+        callback(nil, (message:gsub("%s+$", "")))
       else
-        callback(result.stdout)
+        callback(stdout)
       end
-    end)
-  )
-  if not start_ok then
-    callback(nil, tostring(start_err))
-  end
+    end,
+  }
 end
 
 ---@param value string
@@ -123,85 +116,77 @@ function M.upload(path, repo, callback)
     return
   end
 
-  run_gh(
-    { "api", "--hostname", api_host, api_base .. "/repos/" .. owner .. "/" .. name },
-    function(repo_output, repo_err)
-      if not repo_output then
-        callback(nil, repo_err)
-        return
-      end
-      local repo_data, decode_err = decode_object(repo_output, "repository")
-      if not repo_data then
-        callback(nil, decode_err)
-        return
-      end
-      local repo_id = tonumber(repo_data.id)
-      if not repo_id then
-        callback(nil, "GitHub did not return a repository ID")
-        return
-      end
-
-      local permission_query =
-        string.format("query { repository(owner: %q, name: %q) { viewerPermission } }", owner, name)
-      run_gh(
-        { "api", "--hostname", api_host, api_base .. "/graphql", "-f", "query=" .. permission_query },
-        function(permission_output, permission_err)
-          if not permission_output then
-            callback(nil, permission_err)
-            return
-          end
-          local permission_data, permission_decode_err = decode_object(permission_output, "permission")
-          if not permission_data then
-            callback(nil, permission_decode_err)
-            return
-          end
-          local permission_root = permission_data.data
-          local repository = type(permission_root) == "table" and permission_root.repository or nil
-          if type(repository) ~= "table" or type(repository.viewerPermission) ~= "string" then
-            callback(nil, "GitHub returned malformed permission JSON")
-            return
-          end
-          local permission = repository.viewerPermission
-          if permission ~= "WRITE" and permission ~= "ADMIN" and permission ~= "MAINTAIN" then
-            callback(nil, "Image upload requires WRITE, MAINTAIN, or ADMIN repository permission")
-            return
-          end
-
-          local upload_url = "https://uploads.github.com/user-attachments/assets?"
-            .. M.upload_query(vim.fs.basename(path), "image/png", tostring(repo_id))
-          run_gh({
-            "api",
-            "--hostname",
-            api_host,
-            "--method",
-            "POST",
-            upload_url,
-            "--input",
-            path,
-            "--header",
-            "Content-Type: application/octet-stream",
-            "--header",
-            "Accept: application/vnd.github+json",
-          }, function(response, upload_err)
-            if not response then
-              callback(nil, upload_err)
-              return
-            end
-            local decoded, response_decode_err = decode_object(response, "upload")
-            if not decoded then
-              callback(nil, response_decode_err)
-              return
-            end
-            if not M.valid_attachment_url(decoded.url) then
-              callback(nil, "GitHub returned an unexpected image attachment URL")
-              return
-            end
-            callback(decoded.url)
-          end)
-        end
-      )
+  run_gh({ "api", "--method", "GET", api_base .. "/repos/" .. owner .. "/" .. name }, function(repo_output, repo_err)
+    if not repo_output then
+      callback(nil, repo_err)
+      return
     end
-  )
+    local repo_data, decode_err = decode_object(repo_output, "repository")
+    if not repo_data then
+      callback(nil, decode_err)
+      return
+    end
+    local repo_id = tonumber(repo_data.id)
+    if not repo_id then
+      callback(nil, "GitHub did not return a repository ID")
+      return
+    end
+
+    local permission_query =
+      string.format("query { repository(owner: %q, name: %q) { viewerPermission } }", owner, name)
+    run_gh({ "api", "graphql", "-f", "query=" .. permission_query }, function(permission_output, permission_err)
+      if not permission_output then
+        callback(nil, permission_err)
+        return
+      end
+      local permission_data, permission_decode_err = decode_object(permission_output, "permission")
+      if not permission_data then
+        callback(nil, permission_decode_err)
+        return
+      end
+      local permission_root = permission_data.data
+      local repository = type(permission_root) == "table" and permission_root.repository or nil
+      if type(repository) ~= "table" or type(repository.viewerPermission) ~= "string" then
+        callback(nil, "GitHub returned malformed permission JSON")
+        return
+      end
+      local permission = repository.viewerPermission
+      if permission ~= "WRITE" and permission ~= "ADMIN" and permission ~= "MAINTAIN" then
+        callback(nil, "Image upload requires WRITE, MAINTAIN, or ADMIN repository permission")
+        return
+      end
+
+      local upload_url = "https://uploads.github.com/user-attachments/assets?"
+        .. M.upload_query(vim.fs.basename(path), "image/png", tostring(repo_id))
+      run_gh({
+        "api",
+        "--method",
+        "POST",
+        upload_url,
+        "--input",
+        path,
+        "--header",
+        "Content-Type: application/octet-stream",
+        "--header",
+        "Accept: application/vnd.github+json",
+      }, function(response, upload_err)
+        if not response then
+          callback(nil, upload_err)
+          return
+        end
+        local decoded, response_decode_err = decode_object(response, "upload")
+        if not decoded then
+          callback(nil, response_decode_err)
+          return
+        end
+        if not M.valid_attachment_url(decoded.url) then
+          callback(nil, "GitHub returned an unexpected image attachment URL")
+          return
+        end
+        callback(decoded.url)
+      end, upload_timeout)
+    end)
+  end)
 end
 
 ---@param buffer OctoBuffer

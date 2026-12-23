@@ -131,7 +131,9 @@ Similarly, the REST and GraphQL endpoints can be used as well: >lua
 
     gh.api { "/notifications" }
 <
-This is equivalent to running `gh api /notifications` in the terminal.
+This is equivalent to running `gh api /notifications` in the terminal. Without
+an explicit method Octo cannot tell that this only reads, so it runs as the
+active account. Prefer `gh.api.get` for reads; see |octo-accounts|.
 
 Common REST actions are exposed for convenience: >lua
 
@@ -157,6 +159,7 @@ The GraphQL endpoint is also available. For example,
     gh.api.graphql {
         f = { query = "query { viewer { login } }" },
         jq = ".data.viewer.login",
+        opts = { scope = "account" },
     }
 <
 This is the same as >terminal
@@ -196,6 +199,50 @@ lua objects directly:
 There are plenty of examples in the repo so consider checking it out for more
 reference or read more in the GitHub discussion:
 `Octo discussion edit 876 pwntester/octo.nvim`
+
+ACCOUNTS                                        *octo-accounts*
+
+When `gh auth status` lists several accounts, on one or more hosts, requests
+that only read run as an account that can see the repository they are about:
+the active account whenever it has access, then other accounts on the same
+host, then other hosts. An explicit `hostname`, or the host in a URL or
+`octo://` URI, restricts the choice to that host. Access is checked once per
+repository and remembered until the accounts, the active account or `gh_env`
+change.
+
+Everything else runs exactly once, as the active account. That includes any
+request Octo cannot prove to be a read: a GraphQL document is a read if it
+parses and contains only queries, a REST request if its method is explicitly
+GET or HEAD, and a subcommand if it is a known read such as `gh pr view`. If
+only another account can see a repository, changes to it fail until you run
+`gh auth switch`. Unless a request names a `hostname`, changes go to the
+default host (`github_hostname`, or the host of the current directory's
+remote), even when a read found the repository on another one.
+
+The repository is taken from the GraphQL `repository(owner:, name:)` arguments,
+the REST path, `repo`, or the `repo:`, `org:` and `user:` qualifiers of a
+search. When a read does not name it, declare it in `opts.scope`: >lua
+
+    local gh = require "octo.gh"
+
+    -- A node ID says nothing about its repository
+    gh.api.graphql {
+        query = "query($id: ID!) { node(id: $id) { id } }",
+        fields = { id = id },
+        opts = { scope = { repo = "pwntester/octo.nvim" } },
+    }
+
+    -- About the members-only repositories of an organization
+    gh.repo.list { "my-org", opts = { scope = { owner = "my-org" } } }
+
+    -- About the account itself, not a repository
+    gh.api.get { "/notifications", opts = { scope = "account" } }
+<
+A read that neither names nor declares a scope still runs, as the active
+account, but Octo reports it as an error message. It also reports a read that
+is declared as "account" although it names a repository, and then follows the
+repository. To ask what a change by the active account would be allowed to do,
+use `scope = "mutation-preflight"`, which always runs as the active account.
 
 COMMANDS                                        *octo-commands*
 

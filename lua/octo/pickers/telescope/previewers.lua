@@ -4,7 +4,6 @@ local gh = require "octo.gh"
 local headers = require "octo.gh.headers"
 local writers = require "octo.ui.writers"
 local previewers = require "telescope.previewers"
-local pv_utils = require "telescope.previewers.utils"
 local ts_utils = require "telescope.utils"
 local notifications = require "octo.notifications"
 local defaulter = ts_utils.make_default_callable
@@ -102,9 +101,7 @@ local gist = defaulter(function(opts)
         else
           vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, entry.gist.description)
         end
-        vim.api.nvim_buf_call(bufnr, function()
-          pcall(vim.cmd, "set filetype=" .. string.gsub(file.extension, "\\.", ""))
-        end)
+        require("octo.utils").set_filetype_from_extension(bufnr, file.extension)
       end
     end,
   }
@@ -128,19 +125,27 @@ local commit = defaulter(function(opts)
         vim.list_extend(lines, { "" })
         vim.api.nvim_buf_set_lines(self.state.bufnr, 0, -1, false, lines)
 
-        local url = string.format("/repos/%s/commits/%s", opts.repo, entry.value)
-        local cmd = { "gh", "api", "--paginate", url, "-H", headers.diff }
-        pv_utils.job_maker(cmd, self.state.bufnr, {
-          value = entry.value,
-          bufname = self.state.bufname,
-          mode = "append",
-          callback = function(bufnr, _)
-            vim.bo[bufnr].filetype = "diff"
-            vim.api.nvim_buf_add_highlight(bufnr, -1, "OctoDetailsLabel", 0, 0, string.len "Commit:")
-            vim.api.nvim_buf_add_highlight(bufnr, -1, "OctoDetailsLabel", 1, 0, string.len "Author:")
-            vim.api.nvim_buf_add_highlight(bufnr, -1, "OctoDetailsLabel", 2, 0, string.len "Date:")
-          end,
-        })
+        local bufnr = self.state.bufnr
+        gh.api.get {
+          "/repos/{repo}/commits/{sha}",
+          format = { repo = opts.repo, sha = entry.value },
+          paginate = true,
+          opts = {
+            hostname = opts.hostname,
+            headers = { headers.diff },
+            cb = function(output, stderr, status)
+              if not vim.api.nvim_buf_is_valid(bufnr) then
+                return
+              end
+              local diff = status == 0 and output or "Failed to read commit: " .. (stderr or "")
+              vim.api.nvim_buf_set_lines(bufnr, -1, -1, false, vim.split(diff, "\n"))
+              vim.bo[bufnr].filetype = "diff"
+              vim.api.nvim_buf_add_highlight(bufnr, -1, "OctoDetailsLabel", 0, 0, string.len "Commit:")
+              vim.api.nvim_buf_add_highlight(bufnr, -1, "OctoDetailsLabel", 1, 0, string.len "Author:")
+              vim.api.nvim_buf_add_highlight(bufnr, -1, "OctoDetailsLabel", 2, 0, string.len "Date:")
+            end,
+          },
+        }
       end
     end,
   }

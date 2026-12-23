@@ -6,12 +6,16 @@ local M = {}
 function M.setup()
   local conf = config.values
 
-  vim.cmd(string.format("sign define octo_thread text=%s texthl=OctoBlue", conf.comment_icon))
-  vim.cmd(string.format("sign define octo_thread_resolved text=%s  texthl=OctoGreen", conf.comment_icon))
-  vim.cmd(string.format("sign define octo_thread_outdated text=%s  texthl=OctoRed", conf.comment_icon))
-  vim.cmd(string.format("sign define octo_thread_pending text=%s texthl=OctoYellow", conf.comment_icon))
-  vim.cmd(string.format("sign define octo_thread_resolved_pending text=%s texthl=OctoYellow", conf.comment_icon))
-  vim.cmd(string.format("sign define octo_thread_outdated_pending text=%s texthl=OctoYellow", conf.comment_icon))
+  for name, highlight in pairs {
+    octo_thread = "OctoBlue",
+    octo_thread_resolved = "OctoGreen",
+    octo_thread_outdated = "OctoRed",
+    octo_thread_pending = "OctoYellow",
+    octo_thread_resolved_pending = "OctoYellow",
+    octo_thread_outdated_pending = "OctoYellow",
+  } do
+    vim.fn.sign_define(name, { text = vim.trim(conf.comment_icon), texthl = highlight })
+  end
 
   vim.cmd [[sign define octo_comment_range numhl=OctoGreen]]
   vim.cmd [[sign define octo_clean_block_start text=┌ linehl=OctoEditable]]

@@ -793,6 +793,7 @@ function OctoBuffer:async_fetch_taggable_users()
     format = { repo = self.repo },
     jq = "map(.login)",
     opts = {
+      hostname = self.hostname,
       cb = gh.create_callback {
         success = function(data)
           if utils.is_blank(data) then
@@ -823,6 +824,7 @@ function OctoBuffer:async_fetch_issues()
     format = { repo = self.repo },
     jq = "map({title, number})",
     opts = {
+      hostname = self.hostname,
       cb = gh.create_callback {
         success = function(data)
           ---@type { number: integer, title: string }[]

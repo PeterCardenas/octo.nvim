@@ -10,17 +10,37 @@ describe("GitHub HTTP transport", function()
   local temporary_command
   local temporary_token_output
 
+  -- These tests cover the transport, so gh always reports that no other account is logged in.
+  local function answer_account_discovery(argv, callback)
+    if argv[2] == "auth" and argv[3] == "status" then
+      callback { code = 0, stdout = '{"hosts":{}}', stderr = "" }
+      return { kill = function() end }
+    end
+  end
+
   local function install_system_stub()
     calls = {}
     completions = {}
     vim.system = function(argv, opts, callback)
+      local discovery = answer_account_discovery(argv, callback)
+      if discovery then
+        return discovery
+      end
       calls[#calls + 1] = { argv = argv, opts = opts }
       completions[#completions + 1] = callback
       return { kill = function() end }
     end
   end
 
+  local function wait_for_call(index)
+    assert.is_true(vim.wait(1000, function()
+      return calls[index] ~= nil
+    end))
+    return calls[index]
+  end
+
   local function complete_system(index, result)
+    wait_for_call(index)
     completions[index](result)
   end
 
@@ -42,6 +62,8 @@ describe("GitHub HTTP transport", function()
     original_gh_cmd = config.values.gh_cmd
     original_gh_env = config.values.gh_env
     original_timeout = config.values.timeout
+    -- A configuration of its own keeps each test from seeing accounts discovered earlier.
+    config.values.gh_env = { GH_CONFIG_DIR = vim.fn.tempname() }
     temporary_command = nil
     temporary_token_output = nil
     install_system_stub()
@@ -105,7 +127,7 @@ describe("GitHub HTTP transport", function()
       },
     }
 
-    assert.are.same({ original_gh_cmd, "auth", "token", "--hostname", hostname }, calls[1].argv)
+    assert.are.same({ original_gh_cmd, "auth", "token", "--hostname", hostname }, wait_for_call(1).argv)
     complete_system(1, { code = 0, stdout = "secret-test-token\n", stderr = "" })
     assert.is_true(vim.wait(100, function()
       return #calls == 2
@@ -163,7 +185,7 @@ describe("GitHub HTTP transport", function()
     make_fallback_command()
     local completed = false
     gh.api.graphql {
-      query = require("octo.gh.queries").pull_request_fast_full,
+      query = string.format(require("octo.gh.queries").pull_request_fast_full, ""),
       fields = { owner = "octo", name = "repo", number = 7, timelineCount = 10 },
       jq = ".",
       opts = {
@@ -326,6 +348,7 @@ describe("GitHub HTTP transport", function()
         jq = ".",
         opts = {
           hostname = "octo-unlisted-query.example",
+          scope = "account",
           cb = function()
             completed = completed + 1
           end,
@@ -580,8 +603,16 @@ describe("GitHub HTTP transport", function()
     make_fallback_command()
     local killed = false
     local loaded
-    vim.system = function(argv)
+    vim.system = function(argv, _, callback)
+      local discovery = answer_account_discovery(argv, callback)
+      if discovery then
+        return discovery
+      end
       assert.are.same("auth", argv[2])
+      -- The short deadline is for this lookup only, not for the gh process it falls back to.
+      vim.schedule(function()
+        config.values.timeout = original_timeout
+      end)
       return {
         kill = function()
           killed = true
@@ -603,7 +634,8 @@ describe("GitHub HTTP transport", function()
     assert.is_true(vim.wait(1000, function()
       return loaded ~= nil
     end))
-    assert.is_true(killed)
+    -- gh may be rotating the stored credential; killing it can lose the login.
+    assert.is_false(killed)
     assert.are.same({ data = { fallback = true } }, vim.json.decode(loaded))
   end)
 
@@ -666,7 +698,7 @@ describe("GitHub HTTP transport", function()
     assert.is_truthy(received.stderr:find("timed out", 1, true))
   end)
 
-  it("times out auth lookup and kills the asynchronous gh process", function()
+  it("times out auth lookup without killing gh, which may be rotating the credential", function()
     config.values.timeout = 10
     local killed = false
     vim.system = function(argv)
@@ -685,7 +717,7 @@ describe("GitHub HTTP transport", function()
     assert.is_true(vim.wait(500, function()
       return context ~= nil
     end))
-    assert.is_true(killed)
+    assert.is_false(killed)
     assert.is_nil(context.token)
     assert.is_nil(context.fingerprint)
   end)

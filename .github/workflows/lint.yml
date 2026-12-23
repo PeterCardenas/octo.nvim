@@ -15,4 +15,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      # The gh-gateway hook parses the plugin with Neovim's bundled Lua parser.
+      - uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: stable
       - uses: pre-commit/action@v3.0.1

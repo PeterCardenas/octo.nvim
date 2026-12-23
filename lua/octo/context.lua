@@ -59,11 +59,4 @@ function M.on_comment_in_buffer(cb)
   end)
 end
 
----@param cb fun(comment: any): nil
-function M.on_comment(cb)
-  return M.on_comment_in_buffer(function(comment, _)
-    cb(comment)
-  end)
-end
-
 return M

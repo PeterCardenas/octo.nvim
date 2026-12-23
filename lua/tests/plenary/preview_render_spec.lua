@@ -102,7 +102,7 @@ describe("picker preview rendering", function()
     original_graphql = gh.api.graphql
     original_auth_context = gh.get_auth_context
     gh.get_auth_context = function(hostname, callback)
-      callback { hostname = hostname, token = "test-token", fingerprint = "test-identity", env = {} }
+      callback { hostname = hostname or "github.com", token = "test-token", fingerprint = "test-identity", env = {} }
     end
     config.values.timeline_order = "newest_first"
     bufnr = vim.api.nvim_create_buf(false, true)

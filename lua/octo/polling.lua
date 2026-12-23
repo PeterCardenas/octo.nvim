@@ -425,7 +425,8 @@ function M.track_buffer(bufnr)
   local owner, name = utils.split_repo(octo_buf.repo)
   local bufname = vim.fn.bufname(bufnr)
   local buffer_info = uri.parse(bufname)
-  local hostname = buffer_info and buffer_info.hostname or nil
+  -- The repository may have been found on another host than the one its URI implies.
+  local hostname = octo_buf.hostname or (buffer_info and buffer_info.hostname) or nil
 
   local node = octo_buf.node
   local merge_state = (node and node.mergeStateStatus) or ""

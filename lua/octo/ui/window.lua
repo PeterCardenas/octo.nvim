@@ -112,10 +112,9 @@ function M.create_centered_float(opts)
   }
 
   -- mappings
-  local mapping_opts = { script = true, silent = true, noremap = true, buffer = bufnr, desc = "Close window" }
   vim.keymap.set("n", "<C-c>", function()
     require("octo.ui.window").try_close_wins(winid)
-  end, mapping_opts)
+  end, { script = true, silent = true, noremap = true, buffer = bufnr, desc = "Close window" })
   return winid, bufnr
 end
 

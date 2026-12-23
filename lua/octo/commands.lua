@@ -1,6 +1,7 @@
 ---@diagnostic disable
 local constants = require "octo.constants"
 local context = require "octo.context"
+local git = require "octo.git"
 local navigation = require "octo.navigation"
 local gh = require "octo.gh"
 local graphql = require "octo.gh.graphql"
@@ -28,7 +29,6 @@ OctoLastCmdOpts = nil
 local M = {}
 local review_thread_resolution_queues = {}
 
--- Helper function to extract hostname from octo:// buffer URL
 ---@param review Review?
 ---@return fun()?
 local function begin_review_thread_mutation(review)
@@ -37,13 +37,23 @@ local function begin_review_thread_mutation(review)
   end
 end
 
-local function get_hostname_from_buffer(bufnr)
+---Host of the repository shown in an octo:// buffer, nil when its URI leaves it to the default.
+---@param bufnr? integer
+---@return string?
+local function get_hostname_from_uri(bufnr)
   local ok, bufname = pcall(vim.api.nvim_buf_get_name, bufnr or vim.api.nvim_get_current_buf())
   if not ok then
     bufname = vim.fn.bufname()
   end
   local info = uri.parse(bufname)
   return info and info.hostname or nil
+end
+
+---Host a buffer was actually loaded from. It can differ from the one its URI implies.
+---@param buffer OctoBuffer
+---@return string?
+local function get_hostname_from_buffer(buffer)
+  return buffer.hostname or get_hostname_from_uri(buffer.bufnr)
 end
 
 local function merge_tables(t1, t2)
@@ -295,6 +305,7 @@ function M.setup()
             name = repo,
           },
           opts = {
+            hostname = buffer.hostname,
             cb = gh.create_callback {
               success = function(response)
                 if utils.is_blank(response) then
@@ -935,12 +946,16 @@ function M.setup()
         current_review:add_comment(true)
       end),
       reply = M.add_pr_issue_or_review_thread_comment_reply,
-      url = context.on_comment(function(comment)
+      url = context.on_comment_in_buffer(function(comment, buffer)
         gh.api.graphql {
           query = queries.comment_url,
           f = { id = comment.id },
           jq = ".data.node.url",
-          opts = { cb = gh.create_callback { success = utils.copy_url } },
+          opts = {
+            hostname = buffer.hostname,
+            scope = { repo = buffer.repo },
+            cb = gh.create_callback { success = utils.copy_url },
+          },
         }
       end),
       reference = function()
@@ -974,6 +989,7 @@ function M.setup()
             jq = ".[0]",
             opts = {
               mode = "sync",
+              scope = { repo = utils.get_remote_name() },
             },
           }
           if item == "" then
@@ -1207,7 +1223,7 @@ function M.setup()
   setmetatable(M.commands.pr, {
     __call = function(_)
       utils.get_pull_request_for_current_branch(function(pr)
-        vim.cmd("e " .. utils.get_pull_request_uri(pr.number, pr.repo))
+        utils.open_name("edit", utils.get_pull_request_uri(pr.number, pr.repo))
       end)
     end,
   })
@@ -1330,7 +1346,7 @@ function M.octo(object, action, ...)
       end
     else
       -- Buffer doesn't exist yet — create and load it
-      vim.cmd("edit " .. target_uri)
+      utils.open_name("edit", target_uri)
       -- Store anchor for post-load navigation (buffer loads asynchronously)
       if anchor then
         local bufnr = vim.api.nvim_get_current_buf()
@@ -1354,8 +1370,8 @@ function M.octo(object, action, ...)
       return
     end
 
-    res = pcall(a, ...)
-    if not res then
+    local ok = pcall(a, ...)
+    if not ok then
       utils.error(action and "Failed action: " .. action)
       return
     end
@@ -2045,6 +2061,8 @@ function M.comment_edits()
     fields = { id = node_id },
     jq = ".data.node.userContentEdits",
     opts = {
+      hostname = buffer.hostname,
+      scope = { repo = buffer.repo },
       cb = gh.create_callback {
         success = function(output)
           local result = vim.json.decode(output)
@@ -2284,6 +2302,8 @@ function M.reference_in_new_issue()
       f = { id = comment.id },
       jq = ".data.node",
       opts = {
+        hostname = buffer.hostname,
+        scope = { repo = buffer.repo },
         cb = gh.create_callback {
           success = function(output)
             local node = vim.json.decode(output)
@@ -2467,22 +2487,9 @@ function M.create_pr(is_draft)
         end,
       }
       utils.info(string.format("Pushing '%s' to '%s:%s' ...", local_branch, remote, remote_branch))
-      local ok, Job = pcall(require, "plenary.job")
-      if ok then
-        local job = Job:new {
-          command = "git",
-          args = { "push", remote, local_branch .. ":" .. remote_branch },
-          cwd = vim.fn.getcwd(),
-        }
-        job:sync()
-        --local stdout = table.concat(job:result(), "\n")
-        local stderr = table.concat(job:stderr_result(), "\n")
-        if not utils.is_blank(stderr) then
-          utils.error(stderr)
-        end
-      else
-        utils.error "Aborting PR creation"
-        return
+      local _, stderr = git.run { "push", remote, local_branch .. ":" .. remote_branch }
+      if not utils.is_blank(stderr) then
+        utils.error(stderr)
       end
     else
       utils.error "Aborting PR creation"
@@ -2717,7 +2724,7 @@ function M.pr_checks(buffer)
         end
 
         local workflow = require "octo.workflow_runs"
-        workflow.render { id = run_id, repo = buffer.repo }
+        workflow.render { id = run_id, repo = buffer.repo, hostname = buffer.hostname }
       end,
     })
 
@@ -2777,6 +2784,7 @@ function M.pr_checks(buffer)
     repo = buffer.repo,
     json = "name,bucket,startedAt,completedAt,link",
     opts = {
+      hostname = buffer.hostname,
       cb = gh.create_callback {
         success = show_checks,
       },
@@ -2837,6 +2845,15 @@ function M.merge_pr(...)
   gh.pr.merge(opts)
 end
 
+---Host to spell out in a URI, nil when a host-less URI already implies it.
+---@param hostname string?
+---@return string?
+local function get_uri_hostname(hostname)
+  if hostname and hostname:lower() ~= utils.get_default_host():lower() then
+    return hostname
+  end
+end
+
 ---@param number integer
 ---@param repo string
 ---@param hostname string? GitHub Enterprise hostname, nil for github.com
@@ -2847,7 +2864,7 @@ local function edit_pull_request_diff(number, repo, hostname)
   else
     diff_uri = utils.get_pull_request_diff_uri(number, repo)
   end
-  vim.cmd("edit " .. diff_uri)
+  utils.open_name("edit", diff_uri)
 end
 
 function M.show_pr_diff()
@@ -2855,7 +2872,7 @@ function M.show_pr_diff()
   if not buffer or (not buffer:isPullRequest() and not buffer:isPullRequestDiff()) then
     -- Not in a pull request buffer, fall back to the current branch's pr
     utils.get_pull_request_for_current_branch(function(pr)
-      edit_pull_request_diff(pr.number, pr.repo)
+      edit_pull_request_diff(pr.number, pr.repo, get_uri_hostname(pr.hostname))
     end)
     return
   end
@@ -2865,7 +2882,8 @@ function M.show_pr_diff()
     number = buffer:pullRequest().number
   end
 
-  edit_pull_request_diff(number, buffer.repo, get_hostname_from_buffer(buffer.bufnr))
+  local hostname = get_hostname_from_uri(buffer.bufnr) or get_uri_hostname(buffer.hostname)
+  edit_pull_request_diff(number, buffer.repo, hostname)
 end
 
 local function get_reaction_info(buffer)
@@ -3033,7 +3051,7 @@ function M.set_project_v2_card()
                   success = function()
                     -- TODO do update here
                     -- refresh issue/pr details
-                    local hostname = get_hostname_from_buffer()
+                    local hostname = get_hostname_from_buffer(buffer)
                     require("octo").load(buffer.repo, buffer.kind, buffer.number, hostname, function(obj)
                       writers.write_details(buffer.bufnr, obj, true)
                       node.projectCards = obj.projectCards
@@ -3066,7 +3084,7 @@ function M.remove_project_v2_card()
         cb = gh.create_callback {
           success = function()
             -- refresh issue/pr details
-            local hostname = get_hostname_from_buffer()
+            local hostname = get_hostname_from_buffer(buffer)
             require("octo").load(buffer.repo, buffer.kind, buffer.number, hostname, function(obj)
               node.projectCards = obj.projectCards
               writers.write_details(buffer.bufnr, obj, true)
@@ -3168,7 +3186,7 @@ local function label_action(opts)
     end
 
     local function refresh_details()
-      local hostname = get_hostname_from_buffer()
+      local hostname = get_hostname_from_buffer(buffer)
       require("octo").load(buffer.repo, buffer.kind, buffer.number, hostname, function(obj)
         if buffer:isDiscussion() then
           writers.write_discussion_details(buffer.bufnr, obj)
@@ -3256,7 +3274,7 @@ function M.add_user(subject, logins)
         cb = gh.create_callback {
           success = function()
             -- refresh issue/pr details
-            local hostname = get_hostname_from_buffer()
+            local hostname = get_hostname_from_buffer(buffer)
             require("octo").load(buffer.repo, buffer.kind, buffer.number, hostname, function(obj)
               writers.write_details(buffer.bufnr, obj, true)
               vim.cmd [[stopinsert]]
@@ -3314,7 +3332,7 @@ function M.remove_assignee(login)
         cb = gh.create_callback {
           success = function()
             -- refresh issue/pr details
-            local hostname = get_hostname_from_buffer()
+            local hostname = get_hostname_from_buffer(buffer)
             require("octo").load(buffer.repo, buffer.kind, buffer.number, hostname, function(obj)
               writers.write_details(buffer.bufnr, obj, true)
             end)
@@ -3354,7 +3372,7 @@ function M.remove_reviewer(login)
       opts = {
         cb = gh.create_callback {
           success = function()
-            local hostname = get_hostname_from_buffer()
+            local hostname = get_hostname_from_buffer(buffer)
             require("octo").load(buffer.repo, buffer.kind, buffer.number, hostname, function(obj)
               writers.write_details(buffer.bufnr, obj, true)
             end)

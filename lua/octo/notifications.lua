@@ -57,6 +57,7 @@ function M.copy_notification_url(notification)
     url,
     jq = ".html_url",
     opts = {
+      scope = { repo = notification.repository.full_name },
       cb = gh.create_callback { success = utils.copy_url },
     },
   }

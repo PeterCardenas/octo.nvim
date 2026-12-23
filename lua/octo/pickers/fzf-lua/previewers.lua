@@ -142,7 +142,10 @@ function M.search(search_type)
   return previewer
 end
 
-function M.commit(formatted_commits, repo)
+---@param formatted_commits table<string, table>
+---@param repo string
+---@param hostname? string
+function M.commit(formatted_commits, repo, hostname)
   ---@type octo.fzf-lua.Previewer
   local previewer = M.bufferPreviewer:extend()
 
@@ -170,18 +173,22 @@ function M.commit(formatted_commits, repo)
     vim.api.nvim_buf_add_highlight(tmpbuf, -1, "OctoDetailsLabel", 1, 0, string.len "Author:")
     vim.api.nvim_buf_add_highlight(tmpbuf, -1, "OctoDetailsLabel", 2, 0, string.len "Date:")
 
-    local url = string.format("/repos/%s/commits/%s", repo, entry.value)
-    local cmd = table.concat({ "gh", "api", "--paginate", url, "-H", headers.diff }, " ")
-    local proc = io.popen(cmd, "r")
-    local output ---@type string
-    if proc ~= nil then
-      output = proc:read "*a"
-      proc:close()
-    else
-      output = "Failed to read from " .. url
-    end
-
-    vim.api.nvim_buf_set_lines(tmpbuf, #lines, -1, false, vim.split(output, "\n"))
+    gh.api.get {
+      "/repos/{repo}/commits/{sha}",
+      format = { repo = repo, sha = entry.value },
+      paginate = true,
+      opts = {
+        hostname = hostname,
+        headers = { headers.diff },
+        cb = function(output, stderr, status)
+          if self.preview_bufnr ~= tmpbuf or not vim.api.nvim_buf_is_valid(tmpbuf) then
+            return
+          end
+          local diff = status == 0 and output or "Failed to read commit: " .. (stderr or "")
+          vim.api.nvim_buf_set_lines(tmpbuf, #lines, -1, false, vim.split(diff, "\n"))
+        end,
+      },
+    }
 
     self:set_preview_buf(tmpbuf)
     self:update_border(entry.ordinal)
@@ -269,9 +276,7 @@ function M.gist(formatted_gists)
     else
       vim.api.nvim_buf_set_lines(tmpbuf, 0, -1, false, entry.gist.description)
     end
-    vim.api.nvim_buf_call(tmpbuf, function()
-      pcall(vim.cmd, "set filetype=" .. string.gsub(file.extension, "\\.", ""))
-    end)
+    utils.set_filetype_from_extension(tmpbuf, file.extension)
 
     self:set_preview_buf(tmpbuf)
     self:update_border(entry.gist.description)

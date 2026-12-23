@@ -105,10 +105,10 @@ function FilePanel:open()
   --vim.cmd("vertical resize " .. self.width)
   vim.cmd "sp"
   vim.cmd "wincmd J"
-  vim.cmd("resize " .. self.size)
+  vim.cmd(string.format("resize %d", self.size))
   self.winid = vim.api.nvim_get_current_win()
 
-  vim.cmd("buffer " .. self.bufid)
+  vim.cmd(string.format("buffer %d", self.bufid))
 
   for k, v in pairs(FilePanel.winopts) do
     vim.api.nvim_set_option_value(k, v, { win = self.winid, scope = "local" })
@@ -495,7 +495,7 @@ function M.next_thread()
     end
   end
   if candidate < math.huge then
-    vim.cmd(":" .. candidate)
+    vim.cmd(string.format(":%d", candidate))
   end
 end
 
@@ -512,7 +512,7 @@ function M.prev_thread()
     end
   end
   if candidate > -1 then
-    vim.cmd(":" .. candidate)
+    vim.cmd(string.format(":%d", candidate))
   end
 end
 

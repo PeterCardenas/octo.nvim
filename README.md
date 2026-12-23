@@ -40,6 +40,7 @@ then delete it.
   - [🎯 Requirements](#-requirements)
   - [📦 Installation](#-installation)
   - [🔧 Configuration](#-configuration)
+  - [👥 Multiple accounts and hosts](#-multiple-accounts-and-hosts)
   - [🤖 Commands](#-commands)
   - [📋 PR reviews](#-pr-reviews)
   - [🍞 Completion](#-completion)
@@ -635,6 +636,26 @@ are not delayed.
 this includes `<localleader>gi`, so jumping to issue references works from
 regular repo buffers and review diffs too. Issue previews on `CursorHold` follow
 the same repo-context fallback.
+
+## 👥 Multiple accounts and hosts
+
+When `gh auth status` lists several accounts, Octo reads each repository as an
+account that can see it. You do not need to run `gh auth switch` first.
+
+- **Reads** use the active account whenever it has access, then other accounts on
+  the same host, then other hosts. A host named in a URL or `octo://` URI is never
+  left. Access is checked once per repository with a small request, and the answer
+  is remembered until your accounts, active account or `gh_env` change.
+- **Anything that changes data** always runs once, as the active account. If you can
+  read a private repository only through another account, commenting or merging there
+  fails until you run `gh auth switch`. Most changes also go to the default host
+  (`github_hostname`, or the host of the current directory's remote), even when a
+  repository was found on another one; starting a PR review uses the PR's host.
+- Searches follow their `repo:`, `org:` and `user:` qualifiers. Notifications, gists
+  and unqualified searches use the active account only.
+
+Octo never switches accounts itself: it selects one per `gh` process. A token in
+`GITHUB_TOKEN` or `gh_env` counts as the active account.
 
 ## 🤖 Commands
 

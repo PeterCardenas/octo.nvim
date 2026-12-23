@@ -1,6 +1,8 @@
 ---
 ci:
   autofix_prs: true
+  # pre-commit.ci has no Neovim; .github/workflows/lint.yml runs this hook.
+  skip: [gh-gateway]
 
 repos:
   - repo: https://github.com/JohnnyMorganz/StyLua
@@ -14,6 +16,12 @@ repos:
         entry: scripts/no-vim-notify.sh
         language: script
         files: ^lua/octo/.*\.lua$
+        pass_filenames: false
+      - id: gh-gateway
+        name: Reach GitHub only through the octo.gh gateway
+        entry: scripts/lint-gh-gateway.sh
+        language: script
+        files: \.(lua|vim)$|^scripts/lint-gh-gateway\.sh$
         pass_filenames: false
       - id: gen-config-docs
         name: Auto-generate README config from config.lua

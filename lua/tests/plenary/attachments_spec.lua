@@ -1,7 +1,8 @@
 describe("octo.attachments", function()
   local attachments = require "octo.attachments"
   local config = require "octo.config"
-  local original_system = vim.system
+  local gh = require "octo.gh"
+  local original_run = rawget(gh, "run")
   local original_remote_host = require("octo.utils").get_remote_host
   local original_buffers = _G.octo_buffers
   local original_select = vim.ui.select
@@ -23,20 +24,19 @@ describe("octo.attachments", function()
   end
 
   local function install_transport()
-    ---@type {argv: string[], opts: vim.SystemOpts}[]
+    ---@type {argv: string[], hostname: string, scope: string}[]
     local calls = {}
-    ---@type fun(result: vim.SystemCompleted)[]
+    ---@type fun(stdout: string, stderr: string, status: integer)[]
     local completions = {}
-    vim.system = function(argv, opts, callback)
-      calls[#calls + 1] = { argv = argv, opts = opts }
-      completions[#completions + 1] = callback
-      return { kill = function() end }
+    gh.run = function(opts)
+      calls[#calls + 1] = { argv = opts.args, hostname = opts.hostname, scope = opts.scope }
+      completions[#completions + 1] = opts.cb
     end
     return calls, completions
   end
 
   local function send(completions, index, output, code, stderr)
-    completions[index] { code = code or 0, stdout = output or "", stderr = stderr or "" }
+    completions[index](output or "", stderr or "", code or 0)
   end
 
   local function make_buffer()
@@ -83,7 +83,6 @@ describe("octo.attachments", function()
   end
 
   before_each(function()
-    original_system = vim.system
     original_remote_host = require("octo.utils").get_remote_host
     original_buffers = _G.octo_buffers
     config.values.github_hostname = ""
@@ -92,7 +91,7 @@ describe("octo.attachments", function()
   end)
 
   after_each(function()
-    vim.system = original_system
+    gh.run = original_run
     require("octo.utils").get_remote_host = original_remote_host
     config.values.github_hostname = ""
     _G.octo_buffers = original_buffers
@@ -124,18 +123,21 @@ describe("octo.attachments", function()
     end)
     assert.is_false(done)
     assert.are.equal(1, #calls)
-    assert.is_truthy(table.concat(calls[1].argv, " "):find("--hostname github.com", 1, true))
+    assert.are.equal("github.com", calls[1].hostname)
     assert.is_truthy(table.concat(calls[1].argv, " "):find("https://api.github.com/repos/owner/repo", 1, true))
     send(completions, 1, '{"id":123}')
     assert.is_true(vim.wait(1000, function()
       return #calls == 2
     end))
-    assert.is_truthy(table.concat(calls[2].argv, " "):find("--hostname github.com", 1, true))
+    assert.are.equal("github.com", calls[2].hostname)
+    -- The upload runs as the active account, so its preflight checks must describe that account.
+    assert.are.equal("mutation-preflight", calls[1].scope)
+    assert.are.equal("mutation-preflight", calls[2].scope)
     send(completions, 2, '{"data":{"repository":{"viewerPermission":"WRITE"}}}')
     assert.is_true(vim.wait(1000, function()
       return #calls == 3
     end))
-    assert.is_truthy(table.concat(calls[3].argv, " "):find("--hostname github.com", 1, true))
+    assert.are.equal("github.com", calls[3].hostname)
     send(completions, 3, '{"url":"https://github.com/user-attachments/assets/abc"}')
     assert.is_true(vim.wait(1000, function()
       return done

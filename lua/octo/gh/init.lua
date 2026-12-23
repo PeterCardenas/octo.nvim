@@ -2,6 +2,11 @@ local config = require "octo.config"
 local fragments = require "octo.gh.fragments"
 local queries = require "octo.gh.queries"
 local mutations = require "octo.gh.mutations"
+local classify = require "octo.gh.classify"
+local identity = require "octo.gh.identity"
+local mutation_executor = require "octo.gh.mutation_executor"
+local read_executor = require "octo.gh.read_executor"
+local transport = require "octo.gh.transport"
 local _, Job = pcall(require, "plenary.job")
 local vim = vim
 
@@ -11,32 +16,6 @@ local vim = vim
 ---  [string]: (fun(opts?: { opts?: RunOpts, [string]: any }): string?, string?),
 ---}
 local M = {}
-
-local headers = {
-  "application/vnd.github.v3+json",
-  "application/vnd.github.squirrel-girl-preview+json",
-  "application/vnd.github.comfort-fade-preview+json",
-  "application/vnd.github.bane-preview+json",
-}
-
----@type table<string, string|integer>
-local env_vars = {
-  PATH = vim.env["PATH"],
-  GH_CONFIG_DIR = vim.env["GH_CONFIG_DIR"],
-  GITHUB_TOKEN = vim.env["GITHUB_TOKEN"],
-  XDG_CONFIG_HOME = vim.env["XDG_CONFIG_HOME"],
-  XDG_DATA_HOME = vim.env["XDG_DATA_HOME"],
-  XDG_STATE_HOME = vim.env["XDG_STATE_HOME"],
-  AppData = vim.env["AppData"],
-  LocalAppData = vim.env["LocalAppData"],
-  HOME = vim.env["HOME"],
-  NO_COLOR = 1,
-  http_proxy = vim.env["http_proxy"],
-  https_proxy = vim.env["https_proxy"],
-  no_proxy = vim.env["no_proxy"],
-  SSH_AUTH_SOCK = vim.env["SSH_AUTH_SOCK"],
-  DBUS_SESSION_BUS_ADDRESS = vim.env["DBUS_SESSION_BUS_ADDRESS"],
-}
 
 ---@param stdout string?
 ---@param stderr string?
@@ -69,46 +48,20 @@ local function is_github_enterprise_cloud_hostname(hostname)
   return hostname:lower():match "^.+%.ghe%.com$" ~= nil
 end
 
-local function get_env()
-  local env = env_vars
-  local gh_env = config.values.gh_env
-  if type(gh_env) == "function" then
-    local computed_env = gh_env()
-    if type(computed_env) == "table" then
-      env = vim.tbl_deep_extend("force", env, computed_env)
-    end
-  elseif type(gh_env) == "table" then
-    ---@diagnostic disable-next-line: no-unknown
-    env = vim.tbl_deep_extend("force", env, gh_env)
-  end
-
-  return env
-end
-
----@param env table<string, string|integer>
----@return string
-local function env_signature(env)
-  local keys = vim.tbl_keys(env)
-  table.sort(keys)
-  local values = {}
-  for _, key in ipairs(keys) do
-    values[#values + 1] = key .. "\0" .. tostring(env[key])
-  end
-  return vim.fn.sha256(table.concat(values, "\1"))
-end
-
----@type table<string, { token: string, env_signature: string }>
+---@type table<string, { token: string, signature: string, expires: integer? }>
 local auth_tokens = {}
 ---@type table<string, fun(token: string?, env: table<string, string|integer>)[]>
 local auth_token_waiters = {}
+-- An account switch goes unnoticed when gh's hosts file cannot be watched.
+local unwatched_token_ttl_ns = 60 * 1e9
 
 ---@param hostname string
 ---@param callback fun(token: string?, env: table<string, string|integer>): nil
 local function get_auth_token(hostname, callback)
-  local env = get_env()
-  local signature = env_signature(env)
+  local env = transport.active_env()
+  local signature, watched = identity.signature(env)
   local cached = auth_tokens[hostname]
-  if cached and cached.env_signature ~= signature then
+  if cached and (cached.signature ~= signature or (cached.expires and vim.uv.hrtime() > cached.expires)) then
     auth_tokens[hostname] = nil
     cached = nil
   end
@@ -126,7 +79,6 @@ local function get_auth_token(hostname, callback)
   auth_token_waiters[waiter_key] = { callback }
 
   local finished = false
-  local process ---@type vim.SystemObj?
   local timer = vim.uv.new_timer()
   local function finish(token)
     if finished then
@@ -138,8 +90,12 @@ local function get_auth_token(hostname, callback)
       timer:close()
       timer = nil
     end
-    if token and env_signature(get_env()) == signature then
-      auth_tokens[hostname] = { token = token, env_signature = signature }
+    if token and identity.signature(transport.active_env()) == signature then
+      auth_tokens[hostname] = {
+        token = token,
+        signature = signature,
+        expires = not watched and vim.uv.hrtime() + unwatched_token_ttl_ns or nil,
+      }
     end
     local callbacks = auth_token_waiters[waiter_key]
     auth_token_waiters[waiter_key] = nil
@@ -148,10 +104,10 @@ local function get_auth_token(hostname, callback)
     end
   end
 
-  local ok, child = pcall(
+  local ok = pcall(
     vim.system,
     { config.values.gh_cmd, "auth", "token", "--hostname", hostname },
-    { env = env, text = true },
+    { env = transport.system_env(env), text = true },
     vim.schedule_wrap(function(result)
       local token = result.code == 0 and vim.trim(result.stdout or "") or nil
       if token and (token == "" or token:find "[\r\n]") then
@@ -164,35 +120,34 @@ local function get_auth_token(hostname, callback)
     finish(nil)
     return
   end
-  process = child
   if timer then
+    -- Only stop waiting: gh may be rotating the stored credential, and killing it can lose the login.
     timer:start(
       config.values.timeout,
       0,
       vim.schedule_wrap(function()
-        if process then
-          pcall(process.kill, process, 15)
-        end
         finish(nil)
       end)
     )
   end
 end
 
+---@class octo.gh.AuthAssociation
+---@field request octo.gh.ResolveRequest
+---@field identity_key string
+
 ---@class octo.AuthContext
 ---@field hostname string
 ---@field token string?
 ---@field fingerprint string?
 ---@field env table<string, string|integer>
+---@field association? octo.gh.AuthAssociation why this account was chosen, to forget it when it loses access
 
----Resolve the active gh account for one load. Unlike the request-level token cache,
----this deliberately runs for every load so an account switch cannot reuse old credentials.
 ---@param hostname string
----@param callback fun(context: octo.AuthContext): nil
-function M.get_auth_context(hostname, callback)
-  local env = vim.deepcopy(get_env())
+---@param env octo.gh.Env
+---@param callback fun(token: string?): nil
+local function read_active_token(hostname, env, callback)
   local completed = false
-  local process ---@type vim.SystemObj?
   local timer = vim.uv.new_timer()
   local function finish(token)
     if completed then
@@ -204,19 +159,14 @@ function M.get_auth_context(hostname, callback)
       timer:close()
       timer = nil
     end
-    callback {
-      hostname = hostname,
-      token = token,
-      fingerprint = token and vim.fn.sha256(token) or nil,
-      env = env,
-    }
+    callback(token)
   end
 
-  local ok, child = pcall(
+  local ok = pcall(
     vim.system,
     { config.values.gh_cmd, "auth", "token", "--hostname", hostname },
     {
-      env = env,
+      env = transport.system_env(env),
       text = true,
     },
     vim.schedule_wrap(function(result)
@@ -231,19 +181,59 @@ function M.get_auth_context(hostname, callback)
     finish(nil)
     return
   end
-  process = child
   if timer then
+    -- Only stop waiting: gh may be rotating the stored credential, and killing it can lose the login.
     timer:start(
       config.values.timeout,
       0,
       vim.schedule_wrap(function()
-        if process then
-          pcall(process.kill, process, 15)
-        end
         finish(nil)
       end)
     )
   end
+end
+
+---Resolve the gh account for one load: the account that can see the repository, or gh's active
+---account when no repository is given. Unlike the request-level token cache, the active token is
+---deliberately read for every load so an account switch cannot reuse old credentials.
+---@param hostname string? explicit host; nil lets the repository be found on any logged-in host
+---@param callback fun(context: octo.AuthContext): nil
+---@param repo? string
+function M.get_auth_context(hostname, callback, repo)
+  ---@param resolved_hostname string
+  ---@param env octo.gh.Env
+  ---@param token string?
+  ---@param association octo.gh.AuthAssociation?
+  local function finish(resolved_hostname, env, token, association)
+    callback {
+      hostname = resolved_hostname,
+      token = token,
+      fingerprint = token and vim.fn.sha256(token) or nil,
+      env = env,
+      association = association,
+    }
+  end
+
+  if require("octo.utils").is_blank(hostname) then
+    hostname = nil
+  end
+  if not repo then
+    local env = transport.active_env()
+    local resolved_hostname = transport.resolve_hostname(hostname)
+    read_active_token(resolved_hostname, env, function(token)
+      finish(resolved_hostname, env, token)
+    end)
+    return
+  end
+  read_executor.resolve_repo(hostname, repo, function(resolution, association, env)
+    if resolution.credentials then
+      finish(resolution.hostname, env, resolution.credentials.token, association)
+      return
+    end
+    read_active_token(resolution.hostname, env, function(token)
+      finish(resolution.hostname, env, token, association)
+    end)
+  end)
 end
 
 ---uses GH to get the name of the authenticated user
@@ -258,7 +248,7 @@ function M.get_user_name(remote_hostname)
     enable_recording = true,
     command = config.values.gh_cmd,
     args = { "auth", "status", "--hostname", remote_hostname },
-    env = get_env(),
+    env = transport.active_env(),
   }
   job:sync(config.values.timeout)
   local stderr = table.concat(job:stderr_result(), "\n")
@@ -295,7 +285,7 @@ function M.setup()
     enable_recording = true,
     command = config.values.gh_cmd,
     args = { "auth", "status" },
-    env = get_env(),
+    env = transport.active_env(),
     on_exit = vim.schedule_wrap(function(j_self, _, _)
       local use_proj_v2 = config.values.default_to_projects_v2
       local stderr = table.concat(j_self:stderr_result(), "\n")
@@ -321,6 +311,7 @@ function M.setup()
     hostname = require("octo.utils").get_remote_host()
   end
   get_auth_token(hostname or "github.com", function() end)
+  identity.warm(transport.active_env())
 end
 
 ---Create a callback function for the job
@@ -350,173 +341,69 @@ end
 ---@field stream_cb? fun(stdout: string, stderr: string)
 ---@field headers? string[]
 ---@field hostname? string
+---@field scope? octo.gh.DeclaredScope what a read is about, when its variables, path or --repo do not say
+---@field auth_context? octo.AuthContext account already resolved for a whole load; ignored by mutations
+---@field raw_output? boolean return stdout byte-exact instead of line by line
+---@field timeout? integer milliseconds, defaults to the configured timeout
 ---@field debug? boolean
 ---@field [string] any
 
----Collect paginated `gh api --paginate` output into a JSON array, replicating
----the `--slurp` flag introduced in gh CLI v2.29.0. Older distributions (e.g.
----Debian stable) ship versions that predate this flag, causing octo to hang on
----"Loading..." because the gh call errors immediately and never resolves.
----`gh api --paginate` emits each page as a compact JSON value on its own line,
----so splitting on newlines and re-wrapping produces the same result as --slurp.
----@param output string raw stdout from `gh api --paginate`
----@return string JSON array of all pages
-local function native_slurp(output)
-  local pages = {}
-  for line in (output .. "\n"):gmatch "([^\n]+)\n?" do
-    line = vim.trim(line)
-    if #line > 0 then
-      local ok, decoded = pcall(vim.json.decode, line)
-      if ok then
-        table.insert(pages, decoded)
-      end
-    end
-  end
-  return vim.json.encode(pages)
-end
-
-local resolve_request_hostname
-
----Run a gh command
+---Classify a request and hand it to the only executor allowed to run it. Reads may run as
+---whichever account can see their repository; everything else runs once as the active account.
+---@param args (string|number)[] exact gh arguments
 ---@param opts RunOpts
+---@param direct? fun(hostname: string, credentials: octo.gh.Credentials?, callback: fun(output: string), fallback: fun())
 ---@return string? output
 ---@return string? stderr
-local function run(opts)
-  if not Job then
-    return
-  end
-  opts = opts or {}
-  local conf = config.values
-  local mode = opts.mode or "async"
-
-  -- Strip --slurp and handle it natively so octo works with gh CLI < 2.29.0.
-  local do_slurp = false
-  local filtered_args = {}
-  for _, arg in ipairs(opts.args) do
-    if arg == "--slurp" then
-      do_slurp = true
-    else
-      table.insert(filtered_args, arg)
-    end
-  end
-  opts.args = filtered_args
-  local hostname = ""
-  if opts.args[1] == "api" then
-    table.insert(opts.args, "-H")
-    table.insert(opts.args, "Accept: " .. table.concat(headers, ";"))
-    if opts.args[2] == "graphql" then
-      table.insert(opts.args, "-H")
-      table.insert(opts.args, "X-Github-Next-Global-ID: 1")
-    end
-    local resolved_hostname, hostname_error = resolve_request_hostname(opts.hostname, opts.auth_context)
-    if not resolved_hostname then
-      if opts.cb then
-        opts.cb("", hostname_error or "Could not resolve request hostname", 1)
-      end
-      return
-    end
-    hostname = resolved_hostname
-    table.insert(opts.args, "--hostname")
-    table.insert(opts.args, hostname)
-  end
-  if opts.headers then
-    for _, header in ipairs(opts.headers) do
-      table.insert(opts.args, "-H")
-      table.insert(opts.args, header)
-    end
-  end
-
-  local env = get_env()
-  if opts.auth_context then
-    env = vim.tbl_deep_extend("force", env, opts.auth_context.env)
-    if opts.auth_context.token then
-      if
-        opts.auth_context.hostname:lower() == "github.com"
-        or opts.auth_context.hostname:lower() == "github.localhost"
-        or is_github_enterprise_cloud_hostname(opts.auth_context.hostname)
-      then
-        env.GH_TOKEN = opts.auth_context.token
-        env.GH_ENTERPRISE_TOKEN = nil
-      else
-        env.GH_TOKEN = nil
-        env.GH_ENTERPRISE_TOKEN = opts.auth_context.token
-      end
-    end
-  end
-  if opts.debug then
-    env.GH_DEBUG = "1"
-  end
-
-  local async_finished = false
-  local timer ---@type uv.uv_timer_t|nil
-  local job ---@type Job
-  local function close_async_timer()
-    if timer then
-      timer:stop()
-      timer:close()
-      timer = nil
-    end
-  end
-
-  local function timeout_async_job()
-    if async_finished then
-      return
-    end
-    async_finished = true
-    close_async_timer()
-    if job.pid then
-      pcall(vim.uv.kill, job.pid, 15)
-    end
-    pcall(job.shutdown, job, 124, 15)
-    if opts.cb then
-      opts.cb("", "gh command timed out", 124)
-    end
-  end
-
-  ---@diagnostic disable-next-line: missing-fields
-  job = Job:new {
-    enable_recording = true,
-    command = config.values.gh_cmd,
-    args = opts.args,
-    on_stdout = vim.schedule_wrap(function(err, data, _)
-      if mode == "async" and not async_finished and data and data ~= "" and timer then
-        timer:stop()
-        timer:start(conf.timeout, 0, vim.schedule_wrap(timeout_async_job))
-      end
-      if mode == "async" and opts.stream_cb then
-        opts.stream_cb(data, err)
-      end
-    end),
-    on_exit = vim.schedule_wrap(function(j_self, status, _)
-      if mode ~= "async" or async_finished then
-        return
-      end
-      async_finished = true
-      close_async_timer()
-      if opts.cb then
-        local output = table.concat(j_self:result(), "\n")
-        if do_slurp then
-          output = native_slurp(output)
-        end
-        local stderr = table.concat(j_self:stderr_result(), "\n")
-        opts.cb(output, stderr, status)
-      end
-    end),
-    env = env,
+---@return integer? status
+local function dispatch(args, opts, direct)
+  local is_blank = require("octo.utils").is_blank
+  local is_sync = opts.mode == "sync"
+  -- An asynchronous read starts only after its account is resolved. Copies keep the caller from
+  -- changing a request between its classification and its launch.
+  args = vim.list_slice(args)
+  local headers = opts.headers and vim.list_slice(opts.headers) or nil
+  local classification = classify.classify(args, headers)
+  ---@type octo.gh.Request
+  local request = {
+    args = args,
+    mode = opts.mode or "async",
+    stream_cb = opts.stream_cb,
+    headers = headers,
+    hostname = not is_blank(opts.hostname) and opts.hostname or nil,
+    debug = opts.debug,
+    raw_output = opts.raw_output,
+    timeout = opts.timeout,
   }
-  if mode == "sync" then
-    job:sync(conf.timeout)
-    local output = table.concat(job:result(), "\n")
-    if do_slurp then
-      output = native_slurp(output)
+
+  local output, stderr, status ---@type string?, string?, integer?
+  local function finish(stdout, err, code)
+    output, stderr, status = stdout, err, code
+    if not is_sync and opts.cb then
+      opts.cb(stdout, err, code)
     end
-    return output, table.concat(job:stderr_result(), "\n")
+  end
+
+  if classification.kind == "read" then
+    ---@cast request octo.gh.ReadRequest
+    request.classification = classification
+    request.hostname = request.hostname or classification.hostname
+    request.scope = opts.scope
+    request.auth_context = opts.auth_context
+    request.direct = direct
+    read_executor.execute(request, finish)
   else
-    timer = vim.uv.new_timer()
-    job:start()
-    if not async_finished and timer then
-      timer:start(conf.timeout, 0, vim.schedule_wrap(timeout_async_job))
+    -- Only the host of an authentication context survives here, never its account.
+    local context_hostname = opts.auth_context and opts.auth_context.hostname
+    if request.hostname and context_hostname and request.hostname ~= context_hostname then
+      finish("", "Request hostname conflicts with its authentication context", 1)
+    else
+      request.hostname = request.hostname or context_hostname
+      mutation_executor.execute(request, finish)
     end
+  end
+  if is_sync then
+    return output, stderr, status
   end
 end
 
@@ -642,32 +529,6 @@ function M.create_graphql_opts(opts)
   return opts
 end
 
-local function resolve_api_hostname(hostname)
-  if not require("octo.utils").is_blank(hostname) then
-    return hostname
-  elseif not require("octo.utils").is_blank(config.values.github_hostname) then
-    return config.values.github_hostname
-  end
-  return require("octo.utils").get_remote_host() or "github.com"
-end
-
----@param hostname string?
----@param auth_context octo.AuthContext?
----@return string? resolved_hostname
----@return string? error_message
-resolve_request_hostname = function(hostname, auth_context)
-  if auth_context then
-    if type(auth_context.hostname) ~= "string" or auth_context.hostname == "" then
-      return nil, "Authentication context has no GitHub hostname"
-    end
-    if not require("octo.utils").is_blank(hostname) and hostname ~= auth_context.hostname then
-      return nil, "Request hostname conflicts with its authentication context"
-    end
-    return auth_context.hostname
-  end
-  return resolve_api_hostname(hostname)
-end
-
 ---@param hostname string
 ---@param path string
 ---@param graphql_request boolean
@@ -773,7 +634,7 @@ local function request_with_curl(
   callback,
   fallback,
   retry_auth,
-  auth_context
+  credentials
 )
   if vim.fn.executable "curl" ~= 1 then
     fallback()
@@ -799,9 +660,15 @@ local function request_with_curl(
     if method == "POST" then
       table.insert(config_lines, 'header = "Content-Type: application/json"')
       table.insert(config_lines, 'header = "X-Github-Next-Global-ID: 1"')
-      table.insert(config_lines, "header = " .. quote_curl_config("Accept: " .. table.concat(headers, ";")))
+      table.insert(
+        config_lines,
+        "header = " .. quote_curl_config("Accept: " .. table.concat(transport.accept_headers, ";"))
+      )
     elseif expects_json then
-      table.insert(config_lines, "header = " .. quote_curl_config("Accept: " .. table.concat(headers, ";")))
+      table.insert(
+        config_lines,
+        "header = " .. quote_curl_config("Accept: " .. table.concat(transport.accept_headers, ";"))
+      )
     end
     for _, header in ipairs(request_headers or {}) do
       table.insert(config_lines, "header = " .. quote_curl_config(header))
@@ -831,7 +698,7 @@ local function request_with_curl(
       local output = result.stdout or ""
       local auth_failure = (result.stderr or ""):find("401", 1, true) ~= nil or is_bad_credentials(output)
       if auth_failure then
-        if not retry_auth and not auth_context then
+        if not retry_auth and not credentials then
           auth_tokens[hostname] = nil
           request_with_curl(hostname, url, method, body, request_headers, expects_json, callback, fallback, true)
         else
@@ -881,8 +748,8 @@ local function request_with_curl(
     end
   end
 
-  if auth_context then
-    with_token(auth_context.token, auth_context.env)
+  if credentials then
+    with_token(credentials.token, credentials.env)
   else
     get_auth_token(hostname, with_token)
   end
@@ -921,11 +788,12 @@ local function is_allowlisted_direct_query(query)
   return false
 end
 
+---@alias octo.gh.DirectRead fun(hostname: string, credentials: octo.gh.Credentials?, callback: fun(output: string), fallback: fun())
+
 ---@param graphql_opts table
 ---@param run_opts RunOpts
----@param args string[]
----@return boolean
-local function try_graphql_direct(graphql_opts, run_opts, args)
+---@return octo.gh.DirectRead? direct nil when curl cannot reproduce what gh would do
+local function graphql_direct_read(graphql_opts, run_opts)
   if
     type(run_opts.cb) ~= "function"
     or run_opts.mode == "sync"
@@ -935,58 +803,43 @@ local function try_graphql_direct(graphql_opts, run_opts, args)
     or graphql_opts.slurp
     or (graphql_opts.jq ~= nil and graphql_opts.jq ~= ".")
   then
-    return false
+    return
   end
   for key in pairs(graphql_opts) do
     if key ~= "f" and key ~= "F" and key ~= "jq" and key ~= "paginate" and key ~= "slurp" then
-      return false
+      return
     end
   end
   local fields = graphql_opts.F
   local raw_fields = graphql_opts.f
   if type(fields) ~= "table" or type(raw_fields) ~= "table" or vim.tbl_count(raw_fields) ~= 1 then
-    return false
+    return
   end
   local query = raw_fields.query
   if type(query) ~= "string" or not is_allowlisted_direct_query(query) then
-    return false
-  end
-  local hostname = resolve_request_hostname(run_opts.hostname, run_opts.auth_context)
-  if not hostname then
-    return false
-  end
-  local url = direct_api_url(hostname, "/graphql", true)
-  if not url then
-    return false
+    return
   end
   local ok, body = pcall(vim.json.encode, { query = query, variables = fields })
   if not ok or type(body) ~= "string" then
-    return false
+    return
   end
+  local request_headers = vim.list_slice(run_opts.headers or {})
 
-  request_with_curl(hostname, url, "POST", body, run_opts.headers, true, function(output)
-    run_opts.cb(output, nil, 0)
-  end, function()
-    run {
-      args = args,
-      mode = run_opts.mode,
-      cb = run_opts.cb,
-      stream_cb = run_opts.stream_cb,
-      headers = run_opts.headers,
-      hostname = run_opts.hostname,
-      debug = run_opts.debug,
-      auth_context = run_opts.auth_context,
-    }
-  end, false, run_opts.auth_context)
-  return true
+  return function(hostname, credentials, callback, fallback)
+    local url = direct_api_url(hostname, "/graphql", true)
+    if not url then
+      fallback()
+      return
+    end
+    request_with_curl(hostname, url, "POST", body, request_headers, true, callback, fallback, false, credentials)
+  end
 end
 
 ---@param method Method?
 ---@param opts table
 ---@param run_opts RunOpts
----@param args string[]
----@return boolean
-local function try_rest_direct(method, opts, run_opts, args)
+---@return octo.gh.DirectRead? direct nil when curl cannot reproduce what gh would do
+local function rest_direct_read(method, opts, run_opts)
   if
     method ~= "GET"
     or type(run_opts.cb) ~= "function"
@@ -999,50 +852,35 @@ local function try_rest_direct(method, opts, run_opts, args)
     or opts.F
     or opts.f
   then
-    return false
+    return
   end
   local path = opts[1]
   if type(path) ~= "string" then
-    return false
-  end
-  local hostname = resolve_request_hostname(run_opts.hostname, run_opts.auth_context)
-  if not hostname then
-    return false
-  end
-  local url = direct_api_url(hostname, path, false)
-  if not url then
-    return false
+    return
   end
 
   local expects_json = true
   local diff_response = false
-  for _, header in ipairs(run_opts.headers or {}) do
+  local request_headers = vim.list_slice(run_opts.headers or {})
+  for _, header in ipairs(request_headers) do
     if header:find("application/vnd.github.v3.diff", 1, true) then
       expects_json = false
       diff_response = true
     elseif header:find("application/vnd.github.v3.raw", 1, true) then
-      return false
+      return
     end
   end
 
-  request_with_curl(hostname, url, "GET", nil, run_opts.headers, expects_json, function(output)
-    if diff_response then
-      output = normalize_diff_output(output)
+  return function(hostname, credentials, callback, fallback)
+    local url = direct_api_url(hostname, path, false)
+    if not url then
+      fallback()
+      return
     end
-    run_opts.cb(output, nil, 0)
-  end, function()
-    run {
-      args = args,
-      mode = run_opts.mode,
-      cb = run_opts.cb,
-      stream_cb = run_opts.stream_cb,
-      headers = run_opts.headers,
-      hostname = run_opts.hostname,
-      debug = run_opts.debug,
-      auth_context = run_opts.auth_context,
-    }
-  end, false, run_opts.auth_context)
-  return true
+    request_with_curl(hostname, url, "GET", nil, request_headers, expects_json, function(output)
+      callback(diff_response and normalize_diff_output(output) or output)
+    end, fallback, false, credentials)
+  end
 end
 
 --- The gh.api commands
@@ -1072,19 +910,7 @@ function M.api.graphql(opts)
   local args = { "api", "graphql" }
   args = M.insert_args(args, graphql_opts, { ["_"] = "-" })
 
-  if try_graphql_direct(graphql_opts, run_opts, args) then
-    return
-  end
-  return run {
-    args = args,
-    mode = run_opts.mode,
-    cb = run_opts.cb,
-    stream_cb = run_opts.stream_cb,
-    headers = run_opts.headers,
-    hostname = run_opts.hostname,
-    debug = run_opts.debug,
-    auth_context = run_opts.auth_context,
-  }
+  return dispatch(args, run_opts, graphql_direct_read(graphql_opts, run_opts))
 end
 
 ---Mapping between format keys and their values
@@ -1146,19 +972,7 @@ local function rest(method, opts)
     return
   end
 
-  if try_rest_direct(method, opts, run_opts, args) then
-    return
-  end
-  return run {
-    args = args,
-    mode = run_opts.mode,
-    cb = run_opts.cb,
-    stream_cb = run_opts.stream_cb,
-    headers = run_opts.headers,
-    hostname = run_opts.hostname,
-    debug = run_opts.debug,
-    auth_context = run_opts.auth_context,
-  }
+  return dispatch(args, run_opts, rest_direct_read(method, opts, run_opts))
 end
 
 ---@param opts RestOpts
@@ -1201,7 +1015,7 @@ local function create_subcommand(command)
     __call = function(_, opts)
       --- Allow for backwards compatibility with the old API gh.run { ... }
       if command == "run" then
-        return run(opts)
+        return dispatch(opts.args, opts)
       end
     end,
     __index = function(t, key)
@@ -1220,16 +1034,7 @@ local function create_subcommand(command)
         opts.opts = nil
         args = M.insert_args(args, opts, { ["_"] = "-" })
 
-        return run {
-          args = args,
-          mode = run_opts.mode,
-          cb = run_opts.cb,
-          stream_cb = run_opts.stream_cb,
-          headers = run_opts.headers,
-          hostname = run_opts.hostname,
-          debug = run_opts.debug,
-          auth_context = run_opts.auth_context,
-        }
+        return dispatch(args, run_opts)
       end
     end,
   })

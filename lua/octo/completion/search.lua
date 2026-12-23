@@ -10,16 +10,21 @@ local config = require "octo.config"
 local M = {}
 
 local function get_branches(repoWithOwner)
-  local opts = {
+  if utils.is_blank(repoWithOwner) then
+    repoWithOwner = utils.get_remote_name()
+  end
+  if utils.is_blank(repoWithOwner) then
+    utils.error "Cannot find repo"
+    return {}
+  end
+
+  local owner, repo = utils.split_repo(repoWithOwner)
+  local output = gh.api.get {
     "/repos/{owner}/{repo}/branches",
+    format = { owner = owner, repo = repo },
     jq = "map(.name)",
     opts = { mode = "sync" },
   }
-  if not utils.is_blank(repoWithOwner) then
-    local owner, repo = utils.split_repo(repoWithOwner)
-    opts.format = { owner = owner, repo = repo }
-  end
-  local output = gh.api.get(opts)
 
   if utils.is_blank(output) then
     utils.error "No branches found"
@@ -33,7 +38,7 @@ local function get_labels(search, repo)
   local opts = {
     json = "name",
     jq = "map(.name)",
-    opts = { mode = "sync" },
+    opts = { mode = "sync", scope = { repo = repo or utils.get_remote_name() } },
   }
   if search then
     opts.search = search
@@ -100,7 +105,7 @@ local function get_languages()
   local output = gh.api.get {
     "/languages",
     jq = "map(.name)",
-    opts = { mode = "sync" },
+    opts = { mode = "sync", scope = "account" },
   }
   return vim.json.decode(output)
 end

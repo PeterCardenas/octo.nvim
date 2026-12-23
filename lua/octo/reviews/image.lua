@@ -77,7 +77,8 @@ function M.fetch(repo, commit, path, use_local, callback, hostname)
     gh.api.get {
       endpoint,
       opts = {
-        hostname = host,
+        hostname = hostname,
+        scope = { repo = repo },
         cb = function(output, stderr, code)
           if code ~= 0 then
             callback(nil, vim.trim(stderr or "Could not download image"))

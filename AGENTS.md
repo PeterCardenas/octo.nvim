@@ -26,6 +26,13 @@ Do not guess field names, APIs, or review flow behavior.
 
 - Do not call `vim.notify` directly inside `lua/octo/`; use the existing
   `octo.notify` helpers instead. The pre-commit hooks enforce this.
+- Reach GitHub only through `require "octo.gh"`; never launch `gh` or `curl`
+  elsewhere, and run git through `require "octo.git"` or an inline command. Reads
+  that do not name their repository must set `opts.scope`. The `gh-gateway`
+  pre-commit hook (`scripts/lint_gh_gateway.lua`) enforces this. It rejects
+  modules, `vim.*` functions, options and Ex commands it does not know: add one
+  to its reviewed lists only if it cannot launch a program or evaluate code. Open
+  buffers whose name is not a literal with `utils.open_name`.
 - Follow existing patterns in `lua/octo/` and keep changes localized.
 - If you change public configuration, commands, or user-visible behavior, update
   both `README.md` and `doc/octo.txt`.

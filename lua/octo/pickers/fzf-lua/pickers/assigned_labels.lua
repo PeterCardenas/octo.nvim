@@ -31,6 +31,7 @@ return function(opts)
       query = query,
       F = F,
       opts = {
+        hostname = buffer.hostname,
         cb = function(output, stderr)
           if stderr and not utils.is_blank(stderr) then
             utils.error(stderr)

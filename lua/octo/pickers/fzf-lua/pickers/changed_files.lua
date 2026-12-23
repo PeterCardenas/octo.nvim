@@ -6,14 +6,15 @@ local gh = require "octo.gh"
 local previewers = require "octo.pickers.fzf-lua.previewers"
 local utils = require "octo.utils"
 
----@param opts {repo: string, number: integer, prompt_title: string?}
+---@param opts {repo: string, number: integer, hostname?: string, prompt_title: string?}
 return function(opts)
   local formatted_files = {}
 
   local function get_contents(fzf_cb)
     local url = string.format("repos/%s/pulls/%d/files", opts.repo, opts.number)
     gh.run {
-      args = { "api", "--paginate", url },
+      args = { "api", "--method", "GET", "--paginate", url },
+      hostname = opts.hostname,
       cb = function(output, stderr)
         if stderr and not utils.is_blank(stderr) then
           utils.error(stderr)

@@ -569,7 +569,7 @@ function M.display_type(data)
   -- Open buffer in current window using :buffer to ensure jumplist is updated
   local current_buf = vim.api.nvim_get_current_buf()
   if current_buf ~= bufnr then
-    vim.cmd("buffer " .. bufnr)
+    vim.cmd(string.format("buffer %d", bufnr))
   end
 
   -- Set up syntax highlighting

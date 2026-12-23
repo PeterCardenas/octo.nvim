@@ -36,6 +36,7 @@ return function(current_review, callback)
       "/repos/{repo}/pulls/{number}/commits",
       format = { repo = current_review.pull_request.repo, number = current_review.pull_request.number },
       opts = {
+        hostname = current_review.pull_request.hostname,
         cb = function(output, err)
           if err and not utils.is_blank(err) then
             utils.error(err)
@@ -66,7 +67,11 @@ return function(current_review, callback)
   end
 
   fzf.fzf_exec(get_contents, {
-    previewer = previewers.commit(formatted_commits, current_review.pull_request.repo),
+    previewer = previewers.commit(
+      formatted_commits,
+      current_review.pull_request.repo,
+      current_review.pull_request.hostname
+    ),
     fzf_opts = {
       ["--no-multi"] = "", -- TODO this can support multi, maybe.
       ["--info"] = "default",

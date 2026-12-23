@@ -50,6 +50,7 @@ return function(opts)
       paginate = true,
       jq = ".",
       opts = {
+        scope = "account",
         stream_cb = function(output, stderr)
           if stderr and not utils.is_blank(stderr) then
             utils.error(stderr)

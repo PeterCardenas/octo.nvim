@@ -3,7 +3,7 @@ local constants = require "octo.constants"
 local gh = require "octo.gh"
 local graphql = require "octo.gh.graphql"
 local queries = require "octo.gh.queries"
-local _, Job = pcall(require, "plenary.job")
+local git = require "octo.git"
 local notify = require "octo.notify"
 local uri = require "octo.uri"
 local vim = vim
@@ -276,18 +276,13 @@ end
 function M.parse_git_remote()
   local conf = config.values
   local aliases = conf.ssh_aliases
-  ---@diagnostic disable-next-line: missing-fields
-  local job = Job:new { command = "git", args = { "remote", "-v" }, cwd = vim.fn.getcwd() }
-  job:sync()
-  local stderr = table.concat(job:stderr_result(), "\n")
+  local lines, stderr = git.run { "remote", "-v" }
   if not M.is_blank(stderr) then
     return {}
   end
   ---@type table<string, OctoRepo>
   local remotes = {}
-  for _, line in
-    ipairs(job:result() --[[@as string[] ]])
-  do
+  for _, line in ipairs(lines) do
     local name, url = line:match "^(%S+)%s+(%S+)"
     if name then
       local remote = M.parse_remote_url(url, aliases)
@@ -394,25 +389,21 @@ function M.get_remote_host(remote)
   return M.get_remote(remote).host
 end
 
+---Host used when nothing names one.
+---@return string
+function M.get_default_host()
+  if not M.is_blank(config.values.github_hostname) then
+    return config.values.github_hostname
+  end
+  return M.get_remote_host() or "github.com"
+end
+
 ---@param commit string
 ---@param cb fun(exists: boolean)
 function M.commit_exists(commit, cb)
-  if not Job then
-    return
-  end
-  ---@diagnostic disable-next-line: missing-fields
-  Job:new({
-    enable_recording = true,
-    command = "git",
-    args = { "cat-file", "-t", commit },
-    on_exit = vim.schedule_wrap(function(j_self, _, _)
-      if "commit" == M.trim(table.concat(j_self:result(), "\n")) then
-        cb(true)
-      else
-        cb(false)
-      end
-    end),
-  }):start()
+  git.start({ "cat-file", "-t", commit }, function(stdout)
+    cb(M.trim(table.concat(stdout, "\n")) == "commit")
+  end)
 end
 
 ---Add a milestone to an issue or PR
@@ -749,32 +740,22 @@ end
 
 ---Merges a PR by number
 function M.merge_pr(pr_number)
-  if not Job then
-    M.error "Aborting PR merge"
-    return
-  end
-
   local conf = config.values
   local args = { "pr", "merge", pr_number }
 
   M.insert_merge_flag(args, conf.default_merge_method)
   M.insert_delete_flag(args, conf.default_delete_branch)
 
-  ---@diagnostic disable-next-line: missing-fields
-  Job:new({
-    command = "gh",
+  gh.run {
     args = args,
-    on_exit = vim.schedule_wrap(function(job, code)
+    cb = function(_, stderr, code)
       if code == 0 then
         M.info("Merged PR " .. pr_number .. "!")
-      else
-        local stderr = table.concat(job:stderr_result(), "\n")
-        if not M.is_blank(stderr) then
-          M.error(stderr)
-        end
+      elseif not M.is_blank(stderr) then
+        M.error(stderr)
       end
-    end),
-  }):start()
+    end,
+  }
 end
 
 --- Formats a integer a large integer by taking the most significant digits with a suffix.
@@ -979,7 +960,10 @@ function M.get_repo_id(repo)
     jq = ".data.repository.id",
     opts = { mode = "sync" },
   }
-  repo_id_cache[cache_key] = id
+  -- A failed lookup must not outlive the access problem that caused it.
+  if not M.is_blank(id) then
+    repo_id_cache[cache_key] = id
+  end
   return id
 end
 
@@ -1154,24 +1138,40 @@ function M.get(kind, ...)
   end
 end
 
+local open_commands = { edit = "edit ", split = "split " }
+
+---Open a buffer by name. Names come from GitHub, so they must never act as Ex text: escaping
+---disarms `|`, backticks and `+command`, but not a newline, which starts another command. Neovim
+---would run a `term://` name as a program. `nvim_cmd` is no alternative: it runs `+command` names.
+---@param command "edit"|"split"
+---@param name string unescaped file name or octo:// URI
+function M.open_name(command, name)
+  local prefix = assert(open_commands[command], "open_name only edits or splits")
+  if name:find "%c" or name:lower():find("term:/", 1, true) then
+    M.error("Refusing to open " .. name:gsub("%c", "?"))
+    return
+  end
+  vim.cmd(prefix .. vim.fn.fnameescape(name))
+end
+
 function M.get_repo(_, repo)
-  vim.cmd("edit " .. M.get_repo_uri(_, repo))
+  M.open_name("edit", M.get_repo_uri(_, repo))
 end
 
 function M.get_issue(...)
-  vim.cmd("edit " .. M.get_issue_uri(...))
+  M.open_name("edit", M.get_issue_uri(...))
 end
 
 function M.get_pull_request(...)
-  vim.cmd("edit " .. M.get_pull_request_uri(...))
+  M.open_name("edit", M.get_pull_request_uri(...))
 end
 
 function M.get_discussion(...)
-  vim.cmd("edit " .. M.get_discussion_uri(...))
+  M.open_name("edit", M.get_discussion_uri(...))
 end
 
 function M.get_release(...)
-  vim.cmd("edit " .. M.get_release_uri(...))
+  M.open_name("edit", M.get_release_uri(...))
 end
 
 ---@param comment_type string?
@@ -1739,6 +1739,8 @@ function M.get_extmark_region(bufnr, mark)
   end
 end
 
+local fork_timeout = 5 * 60 * 1000
+
 function M.fork_repo()
   local buffer = M.get_current_buffer()
 
@@ -1746,7 +1748,15 @@ function M.fork_repo()
     return
   end
   M.info(string.format("Cloning %s. It can take a few minutes", buffer.repo))
-  M.info(vim.fn.system('echo "n" | gh repo fork ' .. buffer.repo .. " 2>&1 | cat "))
+  gh.run {
+    args = { "repo", "fork", buffer.repo, "--clone=false" },
+    timeout = fork_timeout,
+    cb = function(stdout, stderr, status)
+      -- gh reports a successful fork on stderr.
+      local report = status == 0 and M.info or M.error
+      report(vim.trim(stdout .. "\n" .. stderr))
+    end,
+  }
 end
 
 ---For backward compatibility
@@ -1925,6 +1935,8 @@ query($owner: String!, $name: String!, $ref: String!) {
   local function fallback_to_gh_pr_view(hostname)
     gh.run {
       args = { "pr", "view", "--json", "id,number,headRepositoryOwner,headRepository,isCrossRepository,url" },
+      -- gh infers the repository from the current directory, like get_remote_name.
+      scope = { repo = M.get_remote_name() },
       cb = function(output, stderr, status)
         if (status ~= nil and status ~= 0) or M.is_blank(output) then
           report_error(stderr and not M.is_blank(stderr) and stderr or "No PR found for current branch")
@@ -2059,7 +2071,7 @@ function M.get_user_id(login)
     query = queries.user,
     fields = { login = login },
     jq = ".data.user.id",
-    opts = { mode = "sync" },
+    opts = { mode = "sync", scope = "account" },
   }
 
   if id == "" then
@@ -2087,7 +2099,7 @@ function M.get_label_id(label)
     query = queries.repo_labels,
     fields = { owner = owner, name = name },
     jq = jq,
-    opts = { mode = "sync" },
+    opts = { mode = "sync", hostname = buffer.hostname },
   }
   if id == "" then
     return
@@ -2539,6 +2551,17 @@ function M.create_base_search_command(opts)
   end
 
   vim.fn.feedkeys(vim.api.nvim_replace_termcodes(cmd, true, true, true), "n")
+end
+
+---Set a filetype from a file extension that GitHub reported. The value is untrusted, so it must
+---never become part of an Ex command.
+---@param bufnr integer
+---@param extension string?
+function M.set_filetype_from_extension(bufnr, extension)
+  if type(extension) == "string" then
+    -- Vim rejects values that cannot be a filetype.
+    pcall(vim.api.nvim_set_option_value, "filetype", (extension:gsub("^%.", "")), { buf = bufnr })
+  end
 end
 
 ---@param str string

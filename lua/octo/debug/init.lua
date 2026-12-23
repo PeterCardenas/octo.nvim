@@ -32,6 +32,7 @@ function M.list_types(cb)
     query = queries.introspective_types,
     jq = ".data.__schema.types | map({name, description})",
     opts = {
+      scope = "account",
       cb = gh.create_callback {
         success = function(data)
           local decoded = vim.json.decode(data)
@@ -65,6 +66,7 @@ function M.lookup(name, cb)
       query = queries.introspective_type,
       F = { name = n },
       opts = {
+        scope = "account",
         cb = gh.create_callback { success = cb },
       },
     }

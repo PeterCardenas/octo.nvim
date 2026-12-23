@@ -20,6 +20,7 @@ return function(opts)
       paginate = true,
       jq = ".data.repositoryOwner.repositories.nodes",
       opts = {
+        scope = { owner = opts.login },
         cb = function()
           fzf_cb()
         end,

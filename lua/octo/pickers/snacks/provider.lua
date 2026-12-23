@@ -384,6 +384,7 @@ function M.notifications(opts)
       since = opts.since,
     },
     opts = {
+      scope = not opts.repo and "account" or nil,
       headers = { headers.diff },
       cb = gh.create_callback {
         success = function(output)
@@ -645,12 +646,13 @@ function M.issue_templates(templates, cb)
   }
 end
 
----@param opts {repo: string, number: integer, title: string?}
+---@param opts {repo: string, number: integer, hostname?: string, title: string?}
 function M.commits(opts)
   gh.api.get {
     "/repos/{repo}/pulls/{number}/commits",
     format = { repo = opts.repo, number = opts.number },
     opts = {
+      hostname = opts.hostname,
       paginate = true,
       cb = gh.create_callback {
         success = function(output)
@@ -781,6 +783,7 @@ function M.review_commits(current_review, callback)
     },
     paginate = true,
     opts = {
+      hostname = current_review.pull_request.hostname,
       cb = gh.create_callback {
         success = function(output)
           local results = vim.json.decode(output)
@@ -1157,6 +1160,7 @@ function M.changed_files()
     "/repos/{repo}/pulls/{number}/files",
     format = { repo = buffer.repo, number = buffer.number },
     opts = {
+      hostname = buffer.hostname,
       paginate = true,
       cb = gh.create_callback {
         success = function(output)
@@ -1203,7 +1207,7 @@ function M.changed_files()
               local items = picker:selected { fallback = true }
               picker:close()
               for _, selected in ipairs(items) do
-                vim.cmd("edit " .. vim.fn.fnameescape(selected.filename))
+                utils.open_name("edit", selected.filename)
               end
             end
           end
@@ -1211,8 +1215,13 @@ function M.changed_files()
           -- Add default actions/keys if not overridden
           if not custom_actions_defined["open_in_browser"] then
             final_actions["open_in_browser"] = function(_picker, item)
-              local file_url =
-                string.format("https://github.com/%s/pull/%s/files#diff-%s", opts.repo, opts.number, item.sha)
+              local file_url = string.format(
+                "https://%s/%s/pull/%s/files#diff-%s",
+                buffer.hostname or "github.com",
+                buffer.repo,
+                buffer.number,
+                item.sha
+              )
               navigation.open_in_browser_raw(file_url)
             end
           end
@@ -1334,6 +1343,7 @@ function M.assignees(cb)
     query = query,
     F = F,
     opts = {
+      hostname = buffer.hostname,
       cb = function(output, stderr)
         if stderr and not utils.is_blank(stderr) then
           utils.error(stderr)
@@ -1746,6 +1756,7 @@ function M.assigned_labels(opts)
     query = query,
     F = F,
     opts = {
+      hostname = buffer.hostname,
       cb = function(output, stderr)
         if stderr and not utils.is_blank(stderr) then
           utils.error(stderr)

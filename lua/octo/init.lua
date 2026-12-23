@@ -59,18 +59,6 @@ local function clear_cached_mark(bufnr)
   end
 end
 
----@param hostname string?
----@return string
-local function resolve_hostname(hostname)
-  if not utils.is_blank(hostname) then
-    return hostname
-  end
-  if not utils.is_blank(config.values.github_hostname) then
-    return config.values.github_hostname
-  end
-  return utils.get_remote_host() or "github.com"
-end
-
 ---@param bufnr integer
 ---@param cached boolean
 function M.set_cached_indicator(bufnr, cached)
@@ -277,8 +265,7 @@ function M.load_buffer(opts)
         vim.b[bufnr].octo_loading_skeleton = true
       end
     end
-    local resolved_hostname = resolve_hostname(hostname)
-    gh.get_auth_context(resolved_hostname, function(auth_context)
+    gh.get_auth_context(hostname, function(auth_context)
       if
         active_auth_loads[bufnr] ~= auth_generation
         or not vim.api.nvim_buf_is_valid(bufnr)
@@ -291,7 +278,7 @@ function M.load_buffer(opts)
       opts.hostname = auth_context.hostname
       opts.auth_context_resolved = true
       M.load_buffer(opts)
-    end)
+    end, repo)
     return
   end
 
@@ -680,9 +667,8 @@ function M.load_buffer(opts)
   local cacheable_kind = kind == "pull" or kind == "issue" or kind == "discussion" or kind == "pull_diff"
   local cache_key ---@type string?
   if config.values.persistent_cache.enabled and cacheable_kind then
-    local host = auth_context and auth_context.hostname or resolve_hostname(hostname)
     if auth_context and auth_context.fingerprint then
-      cache_key = persistent_cache.key(host, repo, kind, id, nil, auth_context.fingerprint)
+      cache_key = persistent_cache.key(auth_context.hostname, repo, kind, id, nil, auth_context.fingerprint)
     end
 
     ---@param object table
@@ -1349,7 +1335,6 @@ local fast_load_inflight = {}
 function M.load_preview(repo, kind, id, hostname, cb, on_error, auth_context)
   local normalized_kind = kind == "pull_request" and "pull" or kind
   local owner, name = utils.split_repo(repo)
-  local host = auth_context and auth_context.hostname or resolve_hostname(hostname)
   if auth_context and hostname and hostname ~= auth_context.hostname then
     if on_error then
       on_error "Preview hostname conflicts with its authentication context"
@@ -1357,11 +1342,12 @@ function M.load_preview(repo, kind, id, hostname, cb, on_error, auth_context)
     return
   end
   if not auth_context then
-    gh.get_auth_context(host, function(context)
-      M.load_preview(repo, kind, id, host, cb, on_error, context)
-    end)
+    gh.get_auth_context(hostname, function(context)
+      M.load_preview(repo, kind, id, context.hostname, cb, on_error, context)
+    end, repo)
     return
   end
+  local host = auth_context.hostname
   local identity = auth_context.fingerprint
   local identity_key = identity and vim.fn.sha256(host .. "\0" .. identity) or tostring(vim.loop.hrtime())
   local cache_key = table.concat({ host, identity_key, repo, normalized_kind, tostring(id) }, "|")
@@ -1500,7 +1486,6 @@ end
 ---@param on_error? fun(stderr: string): nil
 ---@param auth_context? octo.AuthContext
 function M.load_pull_preview(repo, number, hostname, cb, on_error, auth_context)
-  local host = auth_context and auth_context.hostname or resolve_hostname(hostname)
   if auth_context and hostname and hostname ~= auth_context.hostname then
     if on_error then
       on_error "Preview hostname conflicts with its authentication context"
@@ -1508,11 +1493,12 @@ function M.load_pull_preview(repo, number, hostname, cb, on_error, auth_context)
     return
   end
   if not auth_context then
-    gh.get_auth_context(host, function(context)
-      M.load_pull_preview(repo, number, host, cb, on_error, context)
-    end)
+    gh.get_auth_context(hostname, function(context)
+      M.load_pull_preview(repo, number, context.hostname, cb, on_error, context)
+    end, repo)
     return
   end
+  local host = auth_context.hostname
 
   local owner, name = utils.split_repo(repo)
   local latest_object ---@type table?
@@ -1608,6 +1594,15 @@ function M.load(repo, kind, id, hostname, cb, opts)
       return
     end
     id = number
+  end
+
+  if not (opts and opts.auth_context) then
+    -- A load is many reads; resolving once keeps all of them on the same account.
+    gh.get_auth_context(hostname, function(auth_context)
+      local pinned_opts = vim.tbl_extend("force", opts or {}, { auth_context = auth_context })
+      M.load(repo, kind, id, auth_context.hostname, cb, pinned_opts)
+    end, repo)
+    return
   end
 
   ---@type string, string, table<string, string|integer>
@@ -2244,6 +2239,8 @@ function M.on_cursor_hold()
         query = queries.reactions_for_object,
         F = { id = id },
         opts = {
+          hostname = buffer.hostname,
+          scope = { repo = buffer.repo },
           cb = function(output, stderr)
             if is_stale() then
               return
@@ -2293,6 +2290,9 @@ function M.on_cursor_hold()
           login = login --[[@as string]],
         },
         opts = {
+          -- Whoever is mentioned here is visible to the account that can see this buffer.
+          hostname = buffer.hostname,
+          scope = { repo = buffer.repo },
           cb = gh.create_callback {
             failure = utils.print_err,
             success = function(data)
@@ -2343,11 +2343,13 @@ function M.on_cursor_hold()
     }
   end
   local owner, name = utils.split_repo(repo)
+  local hostname = buffer and utils.repos_equal(buffer.repo, repo) and buffer.hostname or nil
   gh.api.graphql {
     query = queries.issue_summary,
     F = { owner = owner, name = name, number = number },
     jq = ".data.repository.issueOrPullRequest",
     opts = {
+      hostname = hostname,
       cb = gh.create_callback {
         success = function(output)
           if is_stale() then
@@ -2366,6 +2368,7 @@ function M.on_cursor_hold()
             F = { owner = owner, name = name, number = number },
             jq = ".data.repository.discussion",
             opts = {
+              hostname = hostname,
               cb = gh.create_callback {
                 failure = utils.print_err,
                 success = function(output)
@@ -2401,9 +2404,9 @@ function M.create_buffer(kind, obj, repo, create, hostname)
     vim.api.nvim_set_current_buf(bufnr)
     -- Include hostname in buffer name if provided
     if hostname then
-      vim.cmd(string.format("file octo://%s/%s/%s/%d", hostname, repo, kind, obj.number))
+      vim.api.nvim_buf_set_name(bufnr, string.format("octo://%s/%s/%s/%d", hostname, repo, kind, obj.number))
     else
-      vim.cmd(string.format("file octo://%s/%s/%d", repo, kind, obj.number))
+      vim.api.nvim_buf_set_name(bufnr, string.format("octo://%s/%s/%d", repo, kind, obj.number))
     end
   else
     bufnr = vim.api.nvim_get_current_buf()
@@ -2455,9 +2458,9 @@ function M.create_pull_diff_buffer(obj, repo, create, hostname)
     bufnr = vim.api.nvim_create_buf(true, false)
     vim.api.nvim_set_current_buf(bufnr)
     if hostname then
-      vim.cmd(string.format("file octo://%s/%s/pull/%d/diff", hostname, repo, obj.number))
+      vim.api.nvim_buf_set_name(bufnr, string.format("octo://%s/%s/pull/%d/diff", hostname, repo, obj.number))
     else
-      vim.cmd(string.format("file octo://%s/pull/%d/diff", repo, obj.number))
+      vim.api.nvim_buf_set_name(bufnr, string.format("octo://%s/pull/%d/diff", repo, obj.number))
     end
   else
     bufnr = vim.api.nvim_get_current_buf()
@@ -2473,6 +2476,7 @@ function M.create_pull_diff_buffer(obj, repo, create, hostname)
     bufnr = bufnr,
     number = obj.number,
     repo = repo,
+    hostname = hostname,
     node = obj,
     kind = "pull_diff",
   }

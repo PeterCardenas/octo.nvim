@@ -80,7 +80,9 @@ local function check_gh_binary()
   local config = require "octo.config"
   local gh_cmd = config.values.gh_cmd
   if vim.fn.executable(gh_cmd) == 1 then
-    local version = vim.trim(vim.fn.system(gh_cmd .. " --version"):match "([^\n]+)" or "")
+    local gh = require "octo.gh"
+    local output = gh.run { args = { "--version" }, mode = "sync", scope = "account" } ---@type string?
+    local version = vim.trim((output or ""):match "([^\n]+)" or "")
     vim.health.ok(("`%s` found — %s"):format(gh_cmd, version))
   else
     vim.health.error(("`%s` not found."):format(gh_cmd), {
@@ -151,7 +153,7 @@ local function check_auth()
 
   local data, err = gh.auth.status {
     json = "hosts",
-    opts = { mode = "sync" },
+    opts = { mode = "sync", scope = "account" },
   }
 
   if not utils.is_blank(err) then
@@ -193,7 +195,7 @@ local function check_projects_v2_scope()
 
   local data, _ = gh.auth.status {
     json = "hosts",
-    opts = { mode = "sync" },
+    opts = { mode = "sync", scope = "account" },
   }
 
   if data == nil or utils.is_blank(data) then

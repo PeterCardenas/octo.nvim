@@ -463,6 +463,7 @@ function M.project_columns_v2(cb)
       viewer = vim.g.octo_viewer,
     },
     opts = {
+      hostname = buffer.hostname,
       cb = function(output)
         if not output then
           return
@@ -574,6 +575,7 @@ function M.assigned_labels(opts)
     F = F,
     jq = ".data.repository." .. key .. ".labels.nodes",
     opts = {
+      hostname = buffer.hostname,
       cb = gh.create_callback {
         success = function(output)
           local label_list = vim.json.decode(output)
@@ -627,6 +629,7 @@ function M.assignees(cb)
     F = F,
     paginate = true,
     opts = {
+      hostname = buffer.hostname,
       cb = function(output, stderr)
         if stderr and not utils.is_blank(stderr) then
           utils.error(stderr)
@@ -883,6 +886,7 @@ function M.repos(opts)
     paginate = true,
     jq = ".data.repositoryOwner.repositories.nodes",
     opts = {
+      scope = { owner = opts.login },
       cb = gh.create_callback {
         success = function(output)
           local repos = utils.get_flatten_pages(output)
@@ -909,13 +913,14 @@ function M.repos(opts)
   }
 end
 
----@param opts {repo: string, number: integer}
+---@param opts {repo: string, number: integer, hostname?: string}
 function M.changed_files(opts)
   gh.api.get {
     "/repos/{repo}/pulls/{number}/files",
     format = { repo = opts.repo, number = opts.number },
     paginate = true,
     opts = {
+      hostname = opts.hostname,
       cb = gh.create_callback {
         success = function(output)
           local files = vim.json.decode(output)
@@ -950,7 +955,7 @@ function M.changed_files(opts)
             -- open the file in a split if it exists locally, otherwise show patch
             local filename = choice.filename
             if vim.fn.filereadable(filename) == 1 then
-              vim.cmd("split " .. vim.fn.fnameescape(filename))
+              utils.open_name("split", filename)
             else
               -- show the patch in a scratch buffer
               local bufnr = vim.api.nvim_create_buf(false, true)
@@ -968,7 +973,7 @@ function M.changed_files(opts)
   }
 end
 
----@param opts {repo: string, number: integer}
+---@param opts {repo: string, number: integer, hostname?: string}
 function M.commits(opts)
   -- TODO: graphql
   gh.api.get {
@@ -976,6 +981,7 @@ function M.commits(opts)
     format = { repo = opts.repo, number = opts.number },
     paginate = true,
     opts = {
+      hostname = opts.hostname,
       cb = gh.create_callback {
         success = function(output)
           local commits = vim.json.decode(output)
@@ -1043,6 +1049,7 @@ function M.review_commits(current_review, callback)
     format = { repo = current_review.pull_request.repo, number = current_review.pull_request.number },
     paginate = true,
     opts = {
+      hostname = current_review.pull_request.hostname,
       cb = gh.create_callback {
         success = function(output)
           local commits = vim.json.decode(output)
@@ -1117,6 +1124,7 @@ function M.notifications(opts)
       since = opts.since,
     },
     opts = {
+      scope = not opts.repo and "account" or nil,
       cb = gh.create_callback {
         success = function(output)
           local resp = vim.json.decode(output)
@@ -1198,6 +1206,7 @@ function M.gists(opts)
     paginate = true,
     jq = ".",
     opts = {
+      scope = "account",
       cb = function(output, stderr)
         if stderr and not utils.is_blank(stderr) then
           utils.error(stderr)

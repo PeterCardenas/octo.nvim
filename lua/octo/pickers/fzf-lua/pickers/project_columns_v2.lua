@@ -27,6 +27,7 @@ return function(cb)
       query = queries.projects_v2,
       F = { owner = buffer.owner, name = buffer.name, viewer = vim.g.octo_viewer },
       opts = {
+        hostname = buffer.hostname,
         cb = function(output)
           if output then
             local resp = vim.json.decode(output)
